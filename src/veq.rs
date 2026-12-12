@@ -14,6 +14,7 @@ use crate::{
         bidir_socket::BidirSocket, dual_socket::DualSocket, maybe_dual::MaybeDual,
         versioned_socket::VersionedSocket,
     },
+    framing::{self, FragmentReassembler},
     handler::{Handler, OneTimeId},
     ip_discovery::discover_ips,
     session::SessionId,
@@ -77,16 +78,22 @@ impl VeqSocket {
         let receiver = socket.clone();
         let mut handler_recv = handler.clone();
         tokio::spawn(async move {
+            let mut reassembler = FragmentReassembler::new();
             loop {
                 let mut buf: [u8; 65536] = [0u8; 65536];
 
                 match receiver.recv_from(&mut buf).await {
-                    Ok((len, src)) => {
-                        if let Err(e) = handler_recv.handle_incoming(src, buf[..len].to_vec()).await
-                        {
-                            log::debug!("VeqSocket Handler handle_incoming failed with {e}");
+                    Ok((len, src)) => match reassembler.handle_datagram(src, &buf[..len]) {
+                        Ok(Some(assembled)) => {
+                            if let Err(e) = handler_recv.handle_incoming(src, assembled).await {
+                                log::debug!("VeqSocket Handler handle_incoming failed with {e}");
+                            }
                         }
-                    }
+                        Ok(None) => {}
+                        Err(e) => {
+                            log::debug!("VeqSocket framing dropped datagram from {src}: {e}");
+                        }
+                    },
                     Err(e) => {
                         log::warn!("Could not receive packet from UDP socket: {}", e);
                     }
@@ -95,20 +102,30 @@ impl VeqSocket {
         });
 
         tokio::spawn(async move {
+            let mut next_group: u64 = 0;
             loop {
                 if let Some((dest, packet, ttl)) = outgoing_receiver.recv().await {
-                    let serialized = bincode::serialize(&packet);
-                    if let Err(ref e) = &serialized {
-                        log::debug!("Failed to serialize packet: {e}");
-                        continue;
-                    }
-                    let serialized = serialized.unwrap();
+                    let serialized = match bincode::serialize(&packet) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            log::debug!("Failed to serialize packet: {e}");
+                            continue;
+                        }
+                    };
+                    let frames = match framing::encode_frames(serialized, &mut next_group) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            log::debug!("Failed to frame packet: {e}");
+                            continue;
+                        }
+                    };
                     if let Err(e) = socket.set_ttl(ttl) {
                         log::debug!("Failed to set TTL on socket: {e}");
-                        // continue;
                     }
-                    if let Err(_e) = socket.send_to(&serialized[..], dest).await {
-                        log::error!("Failed to send packet to {}", dest);
+                    for frame in frames {
+                        if let Err(_e) = socket.send_to(&frame[..], dest).await {
+                            log::error!("Failed to send packet to {}", dest);
+                        }
                     }
                 } else {
                     log::warn!("outgoing_receiver channel closed");
@@ -157,7 +174,7 @@ impl VeqSocket {
             one_time_id,
             handler: self.handler.clone(),
         });
-        let delegate = Chunker::new(delegate, 4096);
+        let delegate = Chunker::new(delegate, 1000);
         Ok(VeqSession {
             delegate,
             remote_addr,
