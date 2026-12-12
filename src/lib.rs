@@ -1,4 +1,5 @@
 mod dualstack;
+mod framing;
 mod handler;
 mod ip_discovery;
 mod session;
@@ -167,5 +168,94 @@ mod tests {
             socket1.connection_info().public_key,
             socket2.connection_info().public_key
         );
+    }
+
+    #[tokio::test]
+    async fn test_handshake_and_data_respect_mtu() {
+        use std::{
+            io,
+            net::SocketAddr,
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            },
+        };
+        use tokio::net::UdpSocket;
+
+        use crate::dualstack::{
+            bidir_socket::BidirSocket, maybe_dual::MaybeDual, versioned_socket::VersionedSocket,
+        };
+
+        const MAX_UDP_DATAGRAM: usize = 1232;
+
+        struct MtuCheckingSocket {
+            inner: VersionedSocket,
+            max_seen: Arc<AtomicUsize>,
+        }
+
+        impl BidirSocket for MtuCheckingSocket {
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                self.inner.recv_from(buf).await
+            }
+            fn set_ttl(&self, ttl: u32) -> io::Result<()> {
+                self.inner.set_ttl(ttl)
+            }
+            async fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+                assert!(
+                    buf.len() <= MAX_UDP_DATAGRAM,
+                    "outgoing UDP datagram {} bytes exceeded MTU limit {}",
+                    buf.len(),
+                    MAX_UDP_DATAGRAM
+                );
+                self.max_seen.fetch_max(buf.len(), Ordering::Relaxed);
+                self.inner.send_to(buf, addr).await
+            }
+        }
+
+        impl MaybeDual for MtuCheckingSocket {
+            type SocketT = UdpSocket;
+            fn v4(&self) -> Option<&Self::SocketT> {
+                self.inner.v4()
+            }
+            fn v6(&self) -> Option<&Self::SocketT> {
+                self.inner.v6()
+            }
+        }
+
+        let max_seen1 = Arc::new(AtomicUsize::new(0));
+        let max_seen2 = Arc::new(AtomicUsize::new(0));
+
+        let raw1 = MtuCheckingSocket {
+            inner: VersionedSocket::bind("127.0.0.1:0").await.unwrap(),
+            max_seen: max_seen1.clone(),
+        };
+        let raw2 = MtuCheckingSocket {
+            inner: VersionedSocket::bind("127.0.0.1:0").await.unwrap(),
+            max_seen: max_seen2.clone(),
+        };
+
+        let mut socket1 = VeqSocket::from_socket(raw1, SnowKeypair::new().unwrap())
+            .await
+            .unwrap();
+        let mut socket2 = VeqSocket::from_socket(raw2, SnowKeypair::new().unwrap())
+            .await
+            .unwrap();
+
+        let id = Uuid::new_v4();
+        let info1 = socket1.connection_info();
+        let info2 = socket2.connection_info();
+        let (s1, s2) = join!(socket1.connect(id, info2), socket2.connect(id, info1));
+        let mut conn1 = s1.unwrap();
+        let mut conn2 = s2.unwrap();
+
+        // Send a multi-chunk payload (~10 KB) to exercise both handshake framing and Chunker
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        conn1.send(payload.clone()).await.unwrap();
+        assert_eq!(conn2.recv().await.unwrap(), payload);
+
+        let largest = max_seen1
+            .load(Ordering::Relaxed)
+            .max(max_seen2.load(Ordering::Relaxed));
+        assert!(largest > 0 && largest <= MAX_UDP_DATAGRAM);
     }
 }
