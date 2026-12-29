@@ -88,11 +88,22 @@ impl Handler {
             match pending_session.handle_incoming(src, &packet).await {
                 IncomingOutcome::Ready(ready) => match ready.into_responder().await {
                     Ok(session) => {
+                        log::debug!(
+                            "PendingSessionPoker -> PendingSessionResponder session={} src={} remote_addr={}",
+                            id,
+                            src,
+                            session.remote_addr()
+                        );
                         let mut guard = self.pending_sessions_responder.lock().await;
                         guard.insert(id, (session, one_time_id, sender, wakers));
                     }
                     Err(e) => {
-                        log::debug!("PendingSessionPoker responder() failed with {e}");
+                        log::debug!(
+                            "PendingSessionPoker responder() failed session={} src={} packet_len={} with {e:#}",
+                            id,
+                            src,
+                            packet.data.len()
+                        );
                     }
                 },
                 IncomingOutcome::Rejected(pending_session) => {
@@ -113,7 +124,12 @@ impl Handler {
                             .upgrade_session(id, one_time_id, session, sender, wakers)
                             .await
                         {
-                            log::debug!("Handler upgrade_session() failed with {e}");
+                            log::debug!(
+                                "Handler upgrade_session() failed session={} src={} packet_len={} err={e:#}",
+                                id,
+                                src,
+                                packet.data.len()
+                            );
                         }
                     }
                     Ok(SessionResult::Err(pending_session)) => {
@@ -121,7 +137,12 @@ impl Handler {
                         guard.insert(id, (pending_session, one_time_id, sender, wakers));
                     }
                     Err(e) => {
-                        log::debug!("PendingSessionInitiator session() failed with {e}");
+                        log::debug!(
+                            "PendingSessionInitiator session() failed session={} src={} packet_len={} with {e:#}",
+                            id,
+                            src,
+                            packet.data.len()
+                        );
                     }
                 },
                 IncomingOutcome::Rejected(pending_session) => {
@@ -142,11 +163,19 @@ impl Handler {
                             .upgrade_session(id, one_time_id, session, sender, wakers)
                             .await
                         {
-                            log::debug!("Handler upgrade_session() failed with {e}");
+                            log::debug!(
+                                "Handler upgrade_session() failed session={} err={e:#}",
+                                id
+                            );
                         }
                     }
                     Err(e) => {
-                        log::debug!("PendingSessionResponder session() failed with {e}");
+                        log::debug!(
+                            "PendingSessionResponder session() failed session={} src={} packet_len={} err={e:#}",
+                            id,
+                            src,
+                            packet.data.len()
+                        );
                     }
                 },
                 IncomingOutcome::Rejected(pending_session) => {
@@ -158,8 +187,14 @@ impl Handler {
         }
         let mut established_sessions = self.established_sessions.lock().await;
         if let Some(&mut (_, ref mut session)) = established_sessions.get_mut(&packet.id) {
-            if let Err(e) = session.handle_incoming(packet).await {
-                log::debug!("Established session handle_incoming() failed with {e}");
+            let packet_len = packet.data.len();
+            if let Err(e) = session.handle_incoming(src, packet).await {
+                log::debug!(
+                    "Established session handle_incoming failed session={} src={} packet_len={} err={e:#}",
+                    id,
+                    src,
+                    packet_len
+                );
             }
         }
         Ok(())

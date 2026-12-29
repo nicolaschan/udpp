@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, hash::Hash, sync::Arc};
 
+use anyhow::Context;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -59,13 +60,20 @@ impl LossyTransportState {
         payload: &[u8],
         message: &mut [u8],
     ) -> anyhow::Result<usize> {
-        let nonced: Nonced = bincode::deserialize(payload)?;
+        let nonced: Nonced = bincode::deserialize(payload)
+            .context("failed to deserialize transport nonce/payload")?;
         let nonce = nonced.0;
         let payload = nonced.1;
 
         let mut guard = self.received_nonces.lock().await;
         if guard.contains(&nonce) || guard.first().map(|f| f > &nonce).unwrap_or(false) {
-            return Err(snow::Error::Decrypt.into());
+            return Err(anyhow::anyhow!(
+                "rejected replay/out-of-window nonce={} min_seen={:?} max_seen={:?} window={}",
+                nonce,
+                guard.first(),
+                guard.last(),
+                self.size
+            ));
         }
         guard.insert(nonce);
         while guard.len() > self.size {
@@ -73,7 +81,7 @@ impl LossyTransportState {
         }
         self.stateless
             .read_message(nonce, &payload[..], message)
-            .map_err(|e| e.into())
+            .with_context(|| format!("transport decryption failed nonce={nonce}"))
     }
 }
 

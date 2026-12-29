@@ -7,9 +7,10 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use crossbeam::channel::{unbounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     snow_types::{
-        LossyTransportState, ReceiveResponseResult, SnowInitiation, SnowInitiator, SnowResponder,
-        SnowResponse,
+        LossyTransportState, ReceiveResponseResult, SnowInitiation, SnowInitiator, SnowPublicKey,
+        SnowResponder, SnowResponse,
     },
     veq::{ConnectionInfo, VeqError},
 };
@@ -71,6 +72,15 @@ pub enum Message {
     Payload(Vec<u8>),
 }
 
+impl Message {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Keepalive => "Keepalive",
+            Self::Payload(_) => "Payload",
+        }
+    }
+}
+
 pub enum IncomingOutcome<R, P> {
     Ready(R),
     Rejected(P),
@@ -86,6 +96,8 @@ pub struct PendingSessionPoker {
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     responder: SnowResponder,
+    remote_public_key: SnowPublicKey,
+    started_at: Instant,
 }
 
 impl PendingSessionPoker {
@@ -95,7 +107,22 @@ impl PendingSessionPoker {
         conn_info: ConnectionInfo,
         responder: SnowResponder,
     ) -> PendingSessionPoker {
+        let remote_public_key = conn_info.public_key.clone();
         let addresses = conn_info.addresses;
+        let target_count = addresses.len();
+        let ipv4_targets = addresses.iter().filter(|addr| addr.is_ipv4()).count();
+        let ipv6_targets = addresses.iter().filter(|addr| addr.is_ipv6()).count();
+        let mut targets: Vec<SocketAddr> = addresses.iter().copied().collect();
+        targets.sort();
+        log::debug!(
+            "PendingSessionPoker created session={} targets={} ipv4_targets={} ipv6_targets={} remote_public_key={} addresses={:?}",
+            id,
+            target_count,
+            ipv4_targets,
+            ipv6_targets,
+            remote_public_key.clone().base64(),
+            targets
+        );
         let sender_clone = sender.clone();
         let handle = tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(1000));
@@ -120,7 +147,37 @@ impl PendingSessionPoker {
             id,
             sender,
             responder,
+            remote_public_key,
+            started_at: Instant::now(),
         }
+    }
+
+    fn log_ready(&self, src: SocketAddr, packet_len: usize, packet_kind: &'static str) {
+        log::debug!(
+            "PendingSessionPoker ready session={} src={} packet_len={} packet_kind={} elapsed_ms={}",
+            self.id,
+            src,
+            packet_len,
+            packet_kind,
+            self.started_at.elapsed().as_millis()
+        );
+    }
+
+    fn log_rejected(
+        &self,
+        src: SocketAddr,
+        packet_len: usize,
+        packet_kind: &'static str,
+        error: &anyhow::Error,
+    ) {
+        log::debug!(
+            "PendingSessionPoker rejected packet session={} src={} packet_len={} packet_kind={} elapsed_ms={} err={error:#}",
+            self.id,
+            src,
+            packet_len,
+            packet_kind,
+            self.started_at.elapsed().as_millis()
+        );
     }
 
     fn parse_incoming(
@@ -128,7 +185,8 @@ impl PendingSessionPoker {
         packet: &SessionPacket,
     ) -> Result<(&'static str, SnowInitiation), (&'static str, anyhow::Error)> {
         let raw_message = bincode::deserialize::<RawMessage>(&packet.data)
-            .map_err(|error| ("Invalid", anyhow::Error::from(error)))?;
+            .context("failed to deserialize RawMessage")
+            .map_err(|error| ("Invalid", error))?;
         let packet_kind = raw_message.kind();
         match raw_message {
             RawMessage::HandshakeInitiation(initiation) => Ok((packet_kind, initiation)),
@@ -144,8 +202,10 @@ impl PendingSessionPoker {
         src: SocketAddr,
         packet: &SessionPacket,
     ) -> PokerIncomingOutcome {
+        let packet_len = packet.data.len();
         match self.parse_incoming(packet) {
-            Ok((_packet_kind, initiation)) => {
+            Ok((packet_kind, initiation)) => {
+                self.log_ready(src, packet_len, packet_kind);
                 {
                     let mut guard = self.waker.lock().unwrap();
                     if let Some(waker) = guard.take() {
@@ -158,13 +218,22 @@ impl PendingSessionPoker {
                     initiation,
                 })
             }
-            Err((_packet_kind, _error)) => IncomingOutcome::Rejected(self),
+            Err((packet_kind, error)) => {
+                self.log_rejected(src, packet_len, packet_kind, &error);
+                IncomingOutcome::Rejected(self)
+            }
         }
     }
 
     pub fn abort(&mut self) {
         self.handle.abort();
     }
+}
+
+struct IncomingRejection {
+    packet_kind: &'static str,
+    message_kind: Option<&'static str>,
+    error: anyhow::Error,
 }
 
 pub struct ReadyPoker {
@@ -180,11 +249,20 @@ impl ReadyPoker {
             sender,
             id,
             responder,
+            remote_public_key,
             ..
         } = self.pending;
         handle.abort();
         let (transport, response) = responder.response(self.initiation)?;
-        Ok(PendingSessionResponder::new(sender, id, self.src, transport, response).await)
+        Ok(PendingSessionResponder::new(
+            sender,
+            id,
+            self.src,
+            transport,
+            response,
+            remote_public_key,
+        )
+        .await)
     }
 }
 
@@ -194,6 +272,7 @@ pub struct PendingSessionInitiator {
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     initiator: SnowInitiator,
+    started_at: Instant,
 }
 
 pub enum SessionResult<E> {
@@ -209,6 +288,9 @@ impl PendingSessionInitiator {
         initiator: SnowInitiator,
     ) -> PendingSessionInitiator {
         let addresses = conn_info.addresses;
+        let target_count = addresses.len();
+        let ipv4_targets = addresses.iter().filter(|addr| addr.is_ipv4()).count();
+        let ipv6_targets = addresses.iter().filter(|addr| addr.is_ipv6()).count();
         let sender_clone = sender.clone();
         let initiation = initiator.initiation();
         let handle = tokio::spawn(async move {
@@ -216,15 +298,29 @@ impl PendingSessionInitiator {
             let serialized_message =
                 bincode::serialize(&RawMessage::HandshakeInitiation(initiation))
                     .expect("Failed to serialize handshake initiation");
+            let initiation_len = serialized_message.len();
             loop {
                 interval.tick().await;
+                log::debug!(
+                    "PendingSessionInitiator sending HandshakeInitiation session={} targets={} ipv4_targets={} ipv6_targets={} packet_len={}",
+                    id,
+                    target_count,
+                    ipv4_targets,
+                    ipv6_targets,
+                    initiation_len
+                );
                 addresses.clone().into_iter().for_each(|addr| {
                     if let Err(e) = sender_clone.send(Outgoing {
                         dest: addr,
                         packet: SessionPacket::new(id, serialized_message.clone()),
                         ttl: 64,
                     }) {
-                        log::warn!("Could not send handshake initiation to {addr}: {}", e);
+                        log::warn!(
+                            "Could not send handshake initiation session={} to {}: {}",
+                            id,
+                            addr,
+                            e
+                        );
                     };
                 });
             }
@@ -235,7 +331,36 @@ impl PendingSessionInitiator {
             id,
             sender,
             initiator,
+            started_at: Instant::now(),
         }
+    }
+
+    fn log_ready(&self, src: SocketAddr, packet_len: usize, packet_kind: &'static str) {
+        log::debug!(
+            "PendingSessionInitiator ready session={} src={} packet_len={} packet_kind={} elapsed_ms={}",
+            self.id,
+            src,
+            packet_len,
+            packet_kind,
+            self.started_at.elapsed().as_millis()
+        );
+    }
+
+    fn log_rejected(
+        &self,
+        src: SocketAddr,
+        packet_len: usize,
+        packet_kind: &'static str,
+        error: &anyhow::Error,
+    ) {
+        log::debug!(
+            "PendingSessionInitiator rejected packet session={} src={} packet_len={} packet_kind={} elapsed_ms={} err={error:#}",
+            self.id,
+            src,
+            packet_len,
+            packet_kind,
+            self.started_at.elapsed().as_millis()
+        );
     }
 
     fn parse_incoming(
@@ -243,7 +368,8 @@ impl PendingSessionInitiator {
         packet: &SessionPacket,
     ) -> Result<(&'static str, SnowResponse), (&'static str, anyhow::Error)> {
         let raw_message = bincode::deserialize::<RawMessage>(&packet.data)
-            .map_err(|error| ("Invalid", anyhow::Error::from(error)))?;
+            .context("failed to deserialize RawMessage")
+            .map_err(|error| ("Invalid", error))?;
         let packet_kind = raw_message.kind();
         match raw_message {
             RawMessage::HandshakeResponse(response) => Ok((packet_kind, response)),
@@ -259,8 +385,10 @@ impl PendingSessionInitiator {
         src: SocketAddr,
         packet: &SessionPacket,
     ) -> InitiatorIncomingOutcome {
+        let packet_len = packet.data.len();
         match self.parse_incoming(packet) {
-            Ok((_packet_kind, response)) => {
+            Ok((packet_kind, response)) => {
+                self.log_ready(src, packet_len, packet_kind);
                 {
                     let mut guard = self.waker.lock().unwrap();
                     if let Some(waker) = guard.take() {
@@ -270,10 +398,14 @@ impl PendingSessionInitiator {
                 IncomingOutcome::Ready(ReadyInitiator {
                     pending: self,
                     src,
+                    packet_len,
                     response,
                 })
             }
-            Err((_packet_kind, _error)) => IncomingOutcome::Rejected(self),
+            Err((packet_kind, error)) => {
+                self.log_rejected(src, packet_len, packet_kind, &error);
+                IncomingOutcome::Rejected(self)
+            }
         }
     }
 
@@ -285,6 +417,7 @@ impl PendingSessionInitiator {
 pub struct ReadyInitiator {
     pending: PendingSessionInitiator,
     src: SocketAddr,
+    packet_len: usize,
     response: SnowResponse,
 }
 
@@ -296,13 +429,25 @@ impl ReadyInitiator {
             id,
             sender,
             initiator,
+            started_at,
             ..
         } = self.pending;
         handle.abort();
+        let elapsed = started_at.elapsed();
         match initiator.receive_response(self.response)? {
-            ReceiveResponseResult::Ok(transport) => Ok(SessionResult::Ok(Session::new(
-                id, self.src, sender, transport,
-            )?)),
+            ReceiveResponseResult::Ok(transport) => {
+                log::debug!(
+                    "PendingSessionInitiator -> Session session={} src={} remote_addr={} packet_len={} elapsed_ms={}",
+                    id,
+                    self.src,
+                    self.src,
+                    self.packet_len,
+                    elapsed.as_millis()
+                );
+                Ok(SessionResult::Ok(Session::new(
+                    id, self.src, sender, transport,
+                )?))
+            }
             ReceiveResponseResult::Err(initiator) => {
                 Ok(SessionResult::Err(PendingSessionInitiator {
                     handle,
@@ -310,6 +455,7 @@ impl ReadyInitiator {
                     id,
                     sender,
                     initiator: *initiator,
+                    started_at,
                 }))
             }
         }
@@ -323,6 +469,8 @@ pub struct PendingSessionResponder {
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     transport: LossyTransportState,
+    started_at: Instant,
+    rejected_packets: u64,
 }
 
 impl PendingSessionResponder {
@@ -332,20 +480,38 @@ impl PendingSessionResponder {
         remote_addr: SocketAddr,
         transport: LossyTransportState,
         response: SnowResponse,
+        remote_public_key: SnowPublicKey,
     ) -> PendingSessionResponder {
         let sender_clone = sender.clone();
         let serialized_message = bincode::serialize(&RawMessage::HandshakeResponse(response))
             .expect("Failed to serialize handshake response");
+        log::debug!(
+            "PendingSessionResponder created session={} remote_addr={} response_len={} remote_public_key={}",
+            id,
+            remote_addr,
+            serialized_message.len(),
+            remote_public_key.clone().base64()
+        );
         let handle = tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(1000));
             loop {
                 interval.tick().await;
+                log::debug!(
+                    "PendingSessionResponder sending HandshakeResponse session={} remote_addr={}",
+                    id,
+                    remote_addr,
+                );
                 if let Err(e) = sender_clone.send(Outgoing {
                     dest: remote_addr,
                     packet: SessionPacket::new(id, serialized_message.clone()),
                     ttl: 64,
                 }) {
-                    log::warn!("Could not send handshake response to {remote_addr}: {}", e);
+                    log::warn!(
+                        "Could not send handshake response session={} to {}: {}",
+                        id,
+                        remote_addr,
+                        e
+                    );
                 };
             }
         });
@@ -356,41 +522,147 @@ impl PendingSessionResponder {
             id,
             sender,
             transport,
+            started_at: Instant::now(),
+            rejected_packets: 0,
         }
     }
 
-    async fn parse_incoming(&mut self, packet: &SessionPacket) -> anyhow::Result<Message> {
-        let raw_message = bincode::deserialize::<RawMessage>(&packet.data)?;
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    fn log_ready(
+        &self,
+        src: SocketAddr,
+        packet_len: usize,
+        packet_kind: &'static str,
+        message_kind: &'static str,
+    ) {
+        log::debug!(
+            "PendingSessionResponder ready session={} src={} packet_len={} packet_kind={} message_kind={} committed_remote_addr={} elapsed_ms={} rejections={}",
+            self.id,
+            src,
+            packet_len,
+            packet_kind,
+            message_kind,
+            self.remote_addr,
+            self.started_at.elapsed().as_millis(),
+            self.rejected_packets
+        );
+    }
+
+    fn log_rejected(
+        &self,
+        src: SocketAddr,
+        packet_len: usize,
+        packet_kind: &'static str,
+        message_kind: Option<&'static str>,
+        error: &anyhow::Error,
+    ) {
+        log::debug!(
+            "PendingSessionResponder rejected packet session={} src={} packet_len={} packet_kind={} message_kind={:?} committed_remote_addr={} elapsed_ms={} rejections={} err={error:#}",
+            self.id,
+            src,
+            packet_len,
+            packet_kind,
+            message_kind,
+            self.remote_addr,
+            self.started_at.elapsed().as_millis(),
+            self.rejected_packets
+        );
+    }
+
+    fn reject(
+        mut self,
+        src: SocketAddr,
+        packet_len: usize,
+        packet_kind: &'static str,
+        message_kind: Option<&'static str>,
+        error: anyhow::Error,
+    ) -> ResponderIncomingOutcome {
+        self.rejected_packets = self.rejected_packets.saturating_add(1);
+        self.log_rejected(src, packet_len, packet_kind, message_kind, &error);
+        IncomingOutcome::Rejected(self)
+    }
+
+    async fn parse_incoming(
+        &mut self,
+        packet: &SessionPacket,
+    ) -> Result<(&'static str, Message), IncomingRejection> {
+        let raw_message = bincode::deserialize::<RawMessage>(&packet.data)
+            .context("failed to deserialize RawMessage")
+            .map_err(|error| IncomingRejection {
+                packet_kind: "Invalid",
+                message_kind: None,
+                error,
+            })?;
+        let packet_kind = raw_message.kind();
         let RawMessage::Encrypted(encrypted) = raw_message else {
-            return Err(anyhow::anyhow!(
-                "Deserialized message not of type Encrypted."
-            ));
+            return Err(IncomingRejection {
+                packet_kind,
+                message_kind: None,
+                error: anyhow::anyhow!("Deserialized message not of type Encrypted."),
+            });
         };
         let mut decrypted = [0u8; 65535];
         let len = self
             .transport
             .read_message(&encrypted, &mut decrypted)
-            .await?;
-        let message = bincode::deserialize::<Message>(&decrypted[..len])?;
-        Ok(message)
+            .await
+            .map_err(|error| IncomingRejection {
+                packet_kind,
+                message_kind: None,
+                error,
+            })?;
+        let message = bincode::deserialize::<Message>(&decrypted[..len])
+            .context("failed to deserialize decrypted Message")
+            .map_err(|error| IncomingRejection {
+                packet_kind,
+                message_kind: None,
+                error,
+            })?;
+        Ok((packet_kind, message))
     }
 
     pub async fn handle_incoming(
         mut self,
-        _src: SocketAddr,
+        src: SocketAddr,
         packet: &SessionPacket,
     ) -> ResponderIncomingOutcome {
-        match self.parse_incoming(packet).await {
-            Ok(Message::Keepalive) => {
+        let packet_len = packet.data.len();
+        let (packet_kind, message) = match self.parse_incoming(packet).await {
+            Ok(value) => value,
+            Err(rejection) => {
+                return self.reject(
+                    src,
+                    packet_len,
+                    rejection.packet_kind,
+                    rejection.message_kind,
+                    rejection.error,
+                );
+            }
+        };
+        let message_kind = message.kind();
+        match message {
+            Message::Keepalive => {
                 {
                     let mut guard = self.waker.lock().unwrap();
                     if let Some(waker) = guard.take() {
                         waker.wake_by_ref();
                     }
                 }
-                IncomingOutcome::Ready(ReadyResponder(self))
+                self.log_ready(src, packet_len, packet_kind, message_kind);
+                IncomingOutcome::Ready(ReadyResponder {
+                    pending: self,
+                    src,
+                    packet_len,
+                })
             }
-            Ok(Message::Payload(_)) | Err(_) => IncomingOutcome::Rejected(self),
+            Message::Payload(_) => {
+                let error =
+                    anyhow::anyhow!("Deserialized decrypted message not of type Keepalive.");
+                self.reject(src, packet_len, packet_kind, Some(message_kind), error)
+            }
         }
     }
 
@@ -399,7 +671,11 @@ impl PendingSessionResponder {
     }
 }
 
-pub struct ReadyResponder(PendingSessionResponder);
+pub struct ReadyResponder {
+    pending: PendingSessionResponder,
+    src: SocketAddr,
+    packet_len: usize,
+}
 
 impl ReadyResponder {
     pub async fn into_session(self) -> anyhow::Result<Session> {
@@ -409,10 +685,21 @@ impl ReadyResponder {
             remote_addr,
             sender,
             transport,
+            started_at,
             ..
-        } = self.0;
+        } = self.pending;
+        let elapsed = started_at.elapsed();
         handle.abort();
-        Ok(Session::new(id, remote_addr, sender, transport)?)
+        let session = Session::new(id, remote_addr, sender, transport)?;
+        log::debug!(
+            "PendingSessionResponder -> Session session={} src={} remote_addr={} packet_len={} elapsed_ms={}",
+            id,
+            self.src,
+            remote_addr,
+            self.packet_len,
+            elapsed.as_millis()
+        );
+        Ok(session)
     }
 }
 
@@ -425,6 +712,8 @@ pub struct Session {
     wakers: Arc<Mutex<BTreeMap<Uuid, Waker>>>,
     heartbeat: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
+    last_inbound: Arc<Mutex<Instant>>,
+    last_keepalive: Arc<Mutex<Instant>>,
     transport: Arc<tokio::sync::Mutex<LossyTransportState>>,
 }
 
@@ -441,6 +730,8 @@ impl Session {
 
         let heartbeat = Arc::new(AtomicBool::new(true));
         let dead = Arc::new(AtomicBool::new(false));
+        let last_inbound = Arc::new(Mutex::new(Instant::now()));
+        let last_keepalive = Arc::new(Mutex::new(Instant::now()));
         let dead_clone = dead.clone();
 
         let sender_clone = sender.clone();
@@ -486,11 +777,24 @@ impl Session {
         let heartbeat_clone = heartbeat.clone();
         let dead_clone = dead.clone();
         let wakers_clone = wakers.clone();
+        let last_inbound_clone = last_inbound.clone();
+        let last_keepalive_clone = last_keepalive.clone();
         tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(5000));
             loop {
                 interval.tick().await;
                 if !heartbeat_clone.load(Ordering::Acquire) {
+                    let last_keepalive_age_ms =
+                        last_keepalive_clone.lock().unwrap().elapsed().as_millis() as u64;
+                    let last_inbound_age_ms =
+                        last_inbound_clone.lock().unwrap().elapsed().as_millis() as u64;
+                    log::debug!(
+                        "Session heartbeat timeout session={} remote_addr={} last_keepalive_age_ms={} last_inbound_age_ms={}",
+                        id,
+                        remote_addr,
+                        last_keepalive_age_ms,
+                        last_inbound_age_ms
+                    );
                     // This session has died, so clean up all remaining wakers
                     dead_clone.store(true, Ordering::Release);
                     let guard = wakers_clone.lock().unwrap();
@@ -509,21 +813,39 @@ impl Session {
             wakers,
             heartbeat,
             dead,
+            last_inbound,
+            last_keepalive,
             transport,
         })
     }
-    pub async fn handle_incoming(&mut self, packet: SessionPacket) -> anyhow::Result<()> {
-        match bincode::deserialize::<RawMessage>(&packet.data)? {
-            RawMessage::HandshakePoke => {}
-            RawMessage::HandshakeInitiation(_) => {}
-            RawMessage::HandshakeResponse(_) => {}
+    pub async fn handle_incoming(
+        &mut self,
+        src: SocketAddr,
+        packet: SessionPacket,
+    ) -> anyhow::Result<()> {
+        let raw_message = bincode::deserialize::<RawMessage>(&packet.data)?;
+        let packet_kind = raw_message.kind();
+        match raw_message {
+            RawMessage::HandshakePoke
+            | RawMessage::HandshakeInitiation(_)
+            | RawMessage::HandshakeResponse(_) => {
+                log::debug!(
+                    "Established session ignored handshake packet session={} src={} packet_kind={}",
+                    self.id,
+                    src,
+                    packet_kind
+                );
+            }
             RawMessage::Encrypted(encrypted) => {
                 let mut data = [0u8; 65535];
                 let mut guard = self.transport.lock().await;
                 let len = guard.read_message(&encrypted, &mut data).await?;
-                let message = bincode::deserialize::<Message>(&data[..len])?;
+                let message = bincode::deserialize::<Message>(&data[..len])
+                    .context("failed to deserialize decrypted Message")?;
+                *self.last_inbound.lock().unwrap() = Instant::now();
                 match message {
                     Message::Keepalive => {
+                        *self.last_keepalive.lock().unwrap() = Instant::now();
                         self.heartbeat.store(true, Ordering::Release);
                     }
                     Message::Payload(data) => {
