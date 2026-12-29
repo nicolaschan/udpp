@@ -84,7 +84,11 @@ impl VeqSocket {
                     Ok((len, src)) => {
                         if let Err(e) = handler_recv.handle_incoming(src, buf[..len].to_vec()).await
                         {
-                            log::debug!("VeqSocket Handler handle_incoming failed with {e}");
+                            log::debug!(
+                                "VeqSocket Handler handle_incoming failed src={} len={} err={e:#}",
+                                src,
+                                len
+                            );
                         }
                     }
                     Err(e) => {
@@ -97,18 +101,33 @@ impl VeqSocket {
         tokio::spawn(async move {
             loop {
                 if let Some(Outgoing { dest, packet, ttl }) = outgoing_receiver.recv().await {
+                    let session_id = packet.id;
                     let serialized = bincode::serialize(&packet);
                     if let Err(ref e) = &serialized {
-                        log::debug!("Failed to serialize packet: {e}");
+                        log::debug!(
+                            "Failed to serialize packet session={} dest={} err={e:#}",
+                            session_id,
+                            dest
+                        );
                         continue;
                     }
                     let serialized = serialized.unwrap();
                     if let Err(e) = socket.set_ttl(ttl) {
-                        log::debug!("Failed to set TTL on socket: {e}");
+                        log::debug!(
+                            "Failed to set TTL on socket session={} dest={} err={e:#}",
+                            session_id,
+                            dest
+                        );
                         // continue;
                     }
-                    if let Err(_e) = socket.send_to(&serialized[..], dest).await {
-                        log::error!("Failed to send packet to {}", dest);
+                    if let Err(e) = socket.send_to(&serialized[..], dest).await {
+                        log::error!(
+                            "Failed to send packet session={} dest={} family={} len={} err={e:#}",
+                            session_id,
+                            dest,
+                            if dest.is_ipv6() { "ipv6" } else { "ipv4" },
+                            serialized.len()
+                        );
                     }
                 } else {
                     log::warn!("outgoing_receiver channel closed");
@@ -139,8 +158,28 @@ impl VeqSocket {
         id: SessionId,
         info: ConnectionInfo,
     ) -> anyhow::Result<VeqSessionAlias> {
+        let is_initiator = self.is_initiator(&info);
+        let role = if is_initiator {
+            "initiator"
+        } else {
+            "responder"
+        };
+        let ipv4_targets = info.addresses.iter().filter(|addr| addr.is_ipv4()).count();
+        let ipv6_targets = info.addresses.iter().filter(|addr| addr.is_ipv6()).count();
+        let mut candidate_addresses: Vec<SocketAddr> = info.addresses.iter().copied().collect();
+        candidate_addresses.sort();
+        log::debug!(
+            "VeqSocket connect start session={} role={} peer_key={} candidates={} ipv4_targets={} ipv6_targets={} addresses={:?}",
+            id,
+            role,
+            info.public_key.clone().base64(),
+            candidate_addresses.len(),
+            ipv4_targets,
+            ipv6_targets,
+            candidate_addresses
+        );
         let (id, one_time_id) = {
-            match self.is_initiator(&info) {
+            match is_initiator {
                 true => self.handler.initiate(id, info).await?,
                 false => self.handler.respond(id, info).await?,
             }
@@ -151,6 +190,12 @@ impl VeqSocket {
             .remote_addr(id)
             .await
             .ok_or(anyhow::anyhow!("Failed to get remote addr"))?;
+        log::debug!(
+            "VeqSocket connect complete session={} role={} remote_addr={}",
+            id,
+            role,
+            remote_addr
+        );
 
         let delegate = Arc::new(BidirectionalSession {
             id,
