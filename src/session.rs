@@ -398,7 +398,6 @@ impl PendingSessionInitiator {
                 IncomingOutcome::Ready(ReadyInitiator {
                     pending: self,
                     src,
-                    packet_len,
                     response,
                 })
             }
@@ -417,7 +416,6 @@ impl PendingSessionInitiator {
 pub struct ReadyInitiator {
     pending: PendingSessionInitiator,
     src: SocketAddr,
-    packet_len: usize,
     response: SnowResponse,
 }
 
@@ -437,11 +435,10 @@ impl ReadyInitiator {
         match initiator.receive_response(self.response)? {
             ReceiveResponseResult::Ok(transport) => {
                 log::debug!(
-                    "PendingSessionInitiator -> Session session={} src={} remote_addr={} packet_len={} elapsed_ms={}",
+                    "PendingSessionInitiator -> Session session={} src={} remote_addr={} elapsed_ms={}",
                     id,
                     self.src,
                     self.src,
-                    self.packet_len,
                     elapsed.as_millis()
                 );
                 Ok(SessionResult::Ok(Session::new(
@@ -652,11 +649,7 @@ impl PendingSessionResponder {
                     }
                 }
                 self.log_ready(src, packet_len, packet_kind, message_kind);
-                IncomingOutcome::Ready(ReadyResponder {
-                    pending: self,
-                    src,
-                    packet_len,
-                })
+                IncomingOutcome::Ready(ReadyResponder { pending: self, src })
             }
             Message::Payload(_) => {
                 let error =
@@ -674,7 +667,6 @@ impl PendingSessionResponder {
 pub struct ReadyResponder {
     pending: PendingSessionResponder,
     src: SocketAddr,
-    packet_len: usize,
 }
 
 impl ReadyResponder {
@@ -692,11 +684,10 @@ impl ReadyResponder {
         handle.abort();
         let session = Session::new(id, remote_addr, sender, transport)?;
         log::debug!(
-            "PendingSessionResponder -> Session session={} src={} remote_addr={} packet_len={} elapsed_ms={}",
+            "PendingSessionResponder -> Session session={} src={} remote_addr={} elapsed_ms={}",
             id,
             self.src,
             remote_addr,
-            self.packet_len,
             elapsed.as_millis()
         );
         Ok(session)
