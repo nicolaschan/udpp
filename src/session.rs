@@ -39,6 +39,13 @@ impl SessionPacket {
     }
 }
 
+#[derive(Debug)]
+pub struct Outgoing {
+    pub dest: SocketAddr,
+    pub packet: SessionPacket,
+    pub ttl: u32,
+}
+
 #[derive(Deserialize, Serialize)]
 pub enum RawMessage {
     HandshakePoke,
@@ -47,24 +54,43 @@ pub enum RawMessage {
     Encrypted(Vec<u8>),
 }
 
+impl RawMessage {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::HandshakePoke => "HandshakePoke",
+            Self::HandshakeInitiation(_) => "HandshakeInitiation",
+            Self::HandshakeResponse(_) => "HandshakeResponse",
+            Self::Encrypted(_) => "Encrypted",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Message {
     Keepalive,
     Payload(Vec<u8>),
 }
 
+pub enum IncomingOutcome<R, P> {
+    Ready(R),
+    Rejected(P),
+}
+
+pub type PokerIncomingOutcome = IncomingOutcome<ReadyPoker, PendingSessionPoker>;
+pub type InitiatorIncomingOutcome = IncomingOutcome<ReadyInitiator, PendingSessionInitiator>;
+pub type ResponderIncomingOutcome = IncomingOutcome<ReadyResponder, PendingSessionResponder>;
+
 pub struct PendingSessionPoker {
     handle: JoinHandle<()>,
-    working_remote_addr: Option<(SocketAddr, SnowInitiation)>,
     waker: Arc<Mutex<Option<Waker>>>,
     id: SessionId,
-    sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+    sender: UnboundedSender<Outgoing>,
     responder: SnowResponder,
 }
 
 impl PendingSessionPoker {
     pub async fn new(
-        sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+        sender: UnboundedSender<Outgoing>,
         id: SessionId,
         conn_info: ConnectionInfo,
         responder: SnowResponder,
@@ -78,11 +104,11 @@ impl PendingSessionPoker {
             loop {
                 interval.tick().await;
                 addresses.clone().into_iter().for_each(|addr| {
-                    if let Err(e) = sender_clone.send((
-                        addr,
-                        SessionPacket::new(id, serialized_message.clone()),
-                        64,
-                    )) {
+                    if let Err(e) = sender_clone.send(Outgoing {
+                        dest: addr,
+                        packet: SessionPacket::new(id, serialized_message.clone()),
+                        ttl: 64,
+                    }) {
                         log::warn!("Could not send handshake poke to {addr}: {}", e);
                     };
                 });
@@ -90,7 +116,6 @@ impl PendingSessionPoker {
         });
         PendingSessionPoker {
             handle,
-            working_remote_addr: None,
             waker: Arc::new(Mutex::new(None)),
             id,
             sender,
@@ -98,36 +123,42 @@ impl PendingSessionPoker {
         }
     }
 
-    pub async fn handle_incoming(&mut self, src: SocketAddr, packet: &SessionPacket) {
-        if let Ok(RawMessage::HandshakeInitiation(initiation)) =
-            bincode::deserialize::<RawMessage>(&packet.data)
-        {
-            self.working_remote_addr = Some((src, initiation));
-            let mut guard = self.waker.lock().unwrap();
-            if let Some(waker) = guard.take() {
-                waker.wake_by_ref();
-            }
+    fn parse_incoming(
+        &self,
+        packet: &SessionPacket,
+    ) -> Result<(&'static str, SnowInitiation), (&'static str, anyhow::Error)> {
+        let raw_message = bincode::deserialize::<RawMessage>(&packet.data)
+            .map_err(|error| ("Invalid", anyhow::Error::from(error)))?;
+        let packet_kind = raw_message.kind();
+        match raw_message {
+            RawMessage::HandshakeInitiation(initiation) => Ok((packet_kind, initiation)),
+            _ => Err((
+                packet_kind,
+                anyhow::anyhow!("Deserialized message not of type HandshakeInitiation."),
+            )),
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.working_remote_addr.is_some()
-    }
-
-    pub async fn responder(self) -> anyhow::Result<PendingSessionResponder> {
-        if let Some((addr, initiation)) = self.working_remote_addr {
-            self.handle.abort();
-            let (transport, response) = self.responder.response(initiation)?;
-            Ok(PendingSessionResponder::new(
-                self.sender.clone(),
-                self.id,
-                addr,
-                transport,
-                response,
-            )
-            .await)
-        } else {
-            Err(anyhow::anyhow!("working_remote_addr is None."))
+    pub async fn handle_incoming(
+        self,
+        src: SocketAddr,
+        packet: &SessionPacket,
+    ) -> PokerIncomingOutcome {
+        match self.parse_incoming(packet) {
+            Ok((_packet_kind, initiation)) => {
+                {
+                    let mut guard = self.waker.lock().unwrap();
+                    if let Some(waker) = guard.take() {
+                        waker.wake_by_ref();
+                    }
+                }
+                IncomingOutcome::Ready(ReadyPoker {
+                    pending: self,
+                    src,
+                    initiation,
+                })
+            }
+            Err((_packet_kind, _error)) => IncomingOutcome::Rejected(self),
         }
     }
 
@@ -136,12 +167,32 @@ impl PendingSessionPoker {
     }
 }
 
+pub struct ReadyPoker {
+    pending: PendingSessionPoker,
+    src: SocketAddr,
+    initiation: SnowInitiation,
+}
+
+impl ReadyPoker {
+    pub async fn into_responder(self) -> anyhow::Result<PendingSessionResponder> {
+        let PendingSessionPoker {
+            handle,
+            sender,
+            id,
+            responder,
+            ..
+        } = self.pending;
+        handle.abort();
+        let (transport, response) = responder.response(self.initiation)?;
+        Ok(PendingSessionResponder::new(sender, id, self.src, transport, response).await)
+    }
+}
+
 pub struct PendingSessionInitiator {
     handle: JoinHandle<()>,
-    working_remote_addr: Option<(SocketAddr, SnowResponse)>,
     waker: Arc<Mutex<Option<Waker>>>,
     id: SessionId,
-    sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+    sender: UnboundedSender<Outgoing>,
     initiator: SnowInitiator,
 }
 
@@ -152,7 +203,7 @@ pub enum SessionResult<E> {
 
 impl PendingSessionInitiator {
     pub async fn new(
-        sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+        sender: UnboundedSender<Outgoing>,
         id: SessionId,
         conn_info: ConnectionInfo,
         initiator: SnowInitiator,
@@ -168,11 +219,11 @@ impl PendingSessionInitiator {
             loop {
                 interval.tick().await;
                 addresses.clone().into_iter().for_each(|addr| {
-                    if let Err(e) = sender_clone.send((
-                        addr,
-                        SessionPacket::new(id, serialized_message.clone()),
-                        64,
-                    )) {
+                    if let Err(e) = sender_clone.send(Outgoing {
+                        dest: addr,
+                        packet: SessionPacket::new(id, serialized_message.clone()),
+                        ttl: 64,
+                    }) {
                         log::warn!("Could not send handshake initiation to {addr}: {}", e);
                     };
                 });
@@ -180,7 +231,6 @@ impl PendingSessionInitiator {
         });
         PendingSessionInitiator {
             handle,
-            working_remote_addr: None,
             waker: Arc::new(Mutex::new(None)),
             id,
             sender,
@@ -188,45 +238,42 @@ impl PendingSessionInitiator {
         }
     }
 
-    pub async fn handle_incoming(&mut self, src: SocketAddr, packet: &SessionPacket) {
-        if let Ok(RawMessage::HandshakeResponse(response)) =
-            bincode::deserialize::<RawMessage>(&packet.data)
-        {
-            self.working_remote_addr = Some((src, response));
-            let mut guard = self.waker.lock().unwrap();
-            if let Some(waker) = guard.take() {
-                waker.wake_by_ref();
-            }
+    fn parse_incoming(
+        &self,
+        packet: &SessionPacket,
+    ) -> Result<(&'static str, SnowResponse), (&'static str, anyhow::Error)> {
+        let raw_message = bincode::deserialize::<RawMessage>(&packet.data)
+            .map_err(|error| ("Invalid", anyhow::Error::from(error)))?;
+        let packet_kind = raw_message.kind();
+        match raw_message {
+            RawMessage::HandshakeResponse(response) => Ok((packet_kind, response)),
+            _ => Err((
+                packet_kind,
+                anyhow::anyhow!("Deserialized message not of type HandshakeResponse."),
+            )),
         }
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.working_remote_addr.is_some()
-    }
-
-    pub async fn session(self) -> anyhow::Result<SessionResult<PendingSessionInitiator>> {
-        if let Some((remote_addr, response)) = self.working_remote_addr {
-            self.handle.abort();
-            match self.initiator.receive_response(response)? {
-                ReceiveResponseResult::Ok(transport) => Ok(SessionResult::Ok(Session::new(
-                    self.id,
-                    remote_addr,
-                    self.sender.clone(),
-                    transport,
-                )?)),
-                ReceiveResponseResult::Err(initiator) => {
-                    Ok(SessionResult::Err(PendingSessionInitiator {
-                        handle: self.handle,
-                        working_remote_addr: None,
-                        waker: self.waker,
-                        id: self.id,
-                        sender: self.sender,
-                        initiator: *initiator,
-                    }))
+    pub async fn handle_incoming(
+        self,
+        src: SocketAddr,
+        packet: &SessionPacket,
+    ) -> InitiatorIncomingOutcome {
+        match self.parse_incoming(packet) {
+            Ok((_packet_kind, response)) => {
+                {
+                    let mut guard = self.waker.lock().unwrap();
+                    if let Some(waker) = guard.take() {
+                        waker.wake_by_ref();
+                    }
                 }
+                IncomingOutcome::Ready(ReadyInitiator {
+                    pending: self,
+                    src,
+                    response,
+                })
             }
-        } else {
-            Ok(SessionResult::Err(self))
+            Err((_packet_kind, _error)) => IncomingOutcome::Rejected(self),
         }
     }
 
@@ -235,37 +282,69 @@ impl PendingSessionInitiator {
     }
 }
 
+pub struct ReadyInitiator {
+    pending: PendingSessionInitiator,
+    src: SocketAddr,
+    response: SnowResponse,
+}
+
+impl ReadyInitiator {
+    pub async fn into_session(self) -> anyhow::Result<SessionResult<PendingSessionInitiator>> {
+        let PendingSessionInitiator {
+            handle,
+            waker,
+            id,
+            sender,
+            initiator,
+            ..
+        } = self.pending;
+        handle.abort();
+        match initiator.receive_response(self.response)? {
+            ReceiveResponseResult::Ok(transport) => Ok(SessionResult::Ok(Session::new(
+                id, self.src, sender, transport,
+            )?)),
+            ReceiveResponseResult::Err(initiator) => {
+                Ok(SessionResult::Err(PendingSessionInitiator {
+                    handle,
+                    waker,
+                    id,
+                    sender,
+                    initiator: *initiator,
+                }))
+            }
+        }
+    }
+}
+
 pub struct PendingSessionResponder {
     handle: JoinHandle<()>,
     remote_addr: SocketAddr,
     waker: Arc<Mutex<Option<Waker>>>,
     id: SessionId,
-    sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+    sender: UnboundedSender<Outgoing>,
     transport: LossyTransportState,
-    ready: bool,
 }
 
 impl PendingSessionResponder {
     pub async fn new(
-        sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+        sender: UnboundedSender<Outgoing>,
         id: SessionId,
         remote_addr: SocketAddr,
         transport: LossyTransportState,
         response: SnowResponse,
     ) -> PendingSessionResponder {
         let sender_clone = sender.clone();
+        let serialized_message = bincode::serialize(&RawMessage::HandshakeResponse(response))
+            .expect("Failed to serialize handshake response");
         let handle = tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(1000));
-            let serialized_message =
-                bincode::serialize(&RawMessage::HandshakeResponse(response.clone()))
-                    .expect("Failed to serialize handshake response");
             loop {
                 interval.tick().await;
-                if let Err(e) = sender_clone.send((
-                    remote_addr,
-                    SessionPacket::new(id, serialized_message.clone()),
-                    64,
-                )) {
+                if let Err(e) = sender_clone.send(Outgoing {
+                    dest: remote_addr,
+                    packet: SessionPacket::new(id, serialized_message.clone()),
+                    ttl: 64,
+                }) {
                     log::warn!("Could not send handshake response to {remote_addr}: {}", e);
                 };
             }
@@ -277,69 +356,41 @@ impl PendingSessionResponder {
             id,
             sender,
             transport,
-            ready: false,
         }
+    }
+
+    async fn parse_incoming(&mut self, packet: &SessionPacket) -> anyhow::Result<Message> {
+        let raw_message = bincode::deserialize::<RawMessage>(&packet.data)?;
+        let RawMessage::Encrypted(encrypted) = raw_message else {
+            return Err(anyhow::anyhow!(
+                "Deserialized message not of type Encrypted."
+            ));
+        };
+        let mut decrypted = [0u8; 65535];
+        let len = self
+            .transport
+            .read_message(&encrypted, &mut decrypted)
+            .await?;
+        let message = bincode::deserialize::<Message>(&decrypted[..len])?;
+        Ok(message)
     }
 
     pub async fn handle_incoming(
-        &mut self,
+        mut self,
         _src: SocketAddr,
         packet: &SessionPacket,
-    ) -> anyhow::Result<()> {
-        if let RawMessage::Encrypted(encrypted) = bincode::deserialize::<RawMessage>(&packet.data)?
-        {
-            let mut decrypted = [0u8; 65535];
-            let len = self
-                .transport
-                .read_message(&encrypted, &mut decrypted)
-                .await?;
-            if let Message::Keepalive = bincode::deserialize(&decrypted[..len])? {
-                self.ready = true;
-                let mut guard = self.waker.lock().unwrap();
-                let waker = guard.take().ok_or(anyhow::anyhow!("No waker in guard"))?;
-                waker.wake_by_ref();
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!(
-                    "Deserialized decrypted message not of type Keepalive."
-                ))
+    ) -> ResponderIncomingOutcome {
+        match self.parse_incoming(packet).await {
+            Ok(Message::Keepalive) => {
+                {
+                    let mut guard = self.waker.lock().unwrap();
+                    if let Some(waker) = guard.take() {
+                        waker.wake_by_ref();
+                    }
+                }
+                IncomingOutcome::Ready(ReadyResponder(self))
             }
-        } else {
-            Err(anyhow::anyhow!(
-                "Deserialized message not of type Encrypted."
-            ))
-        }
-        // if let Ok(len) = self
-        //     .transport
-        //     .read_message(&encrypted, &mut decrypted)
-        //     .await
-        // {
-        //     if let Ok(Message::Keepalive) = bincode::deserialize(&decrypted[..len]) {
-        //         self.ready = true;
-        //         let mut guard = self.waker.lock().unwrap();
-        //         if let Some(waker) = guard.take() {
-        //             waker.wake_by_ref();
-        //         }
-        //     }
-        // }
-        // }
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.ready
-    }
-
-    pub async fn session(self) -> anyhow::Result<Session> {
-        if self.ready {
-            self.handle.abort();
-            Ok(Session::new(
-                self.id,
-                self.remote_addr,
-                self.sender.clone(),
-                self.transport,
-            )?)
-        } else {
-            Err(anyhow::anyhow!("Am not ready"))
+            Ok(Message::Payload(_)) | Err(_) => IncomingOutcome::Rejected(self),
         }
     }
 
@@ -348,10 +399,27 @@ impl PendingSessionResponder {
     }
 }
 
+pub struct ReadyResponder(PendingSessionResponder);
+
+impl ReadyResponder {
+    pub async fn into_session(self) -> anyhow::Result<Session> {
+        let PendingSessionResponder {
+            handle,
+            id,
+            remote_addr,
+            sender,
+            transport,
+            ..
+        } = self.0;
+        handle.abort();
+        Ok(Session::new(id, remote_addr, sender, transport)?)
+    }
+}
+
 pub struct Session {
     id: SessionId,
     pub remote_addr: SocketAddr,
-    sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+    sender: UnboundedSender<Outgoing>,
     messages_sender: Sender<Vec<u8>>,
     messages_receiver: Receiver<Vec<u8>>,
     wakers: Arc<Mutex<BTreeMap<Uuid, Waker>>>,
@@ -364,7 +432,7 @@ impl Session {
     fn new(
         id: SessionId,
         remote_addr: SocketAddr,
-        sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+        sender: UnboundedSender<Outgoing>,
         transport: LossyTransportState,
     ) -> Result<Session, bincode::Error> {
         let (messages_sender, messages_receiver) = unbounded();
@@ -399,9 +467,11 @@ impl Session {
                     continue;
                 }
                 let serialized_message = serialized_message.unwrap();
-                if let Err(e) =
-                    sender_clone.send((remote_addr, SessionPacket::new(id, serialized_message), 64))
-                {
+                if let Err(e) = sender_clone.send(Outgoing {
+                    dest: remote_addr,
+                    packet: SessionPacket::new(id, serialized_message),
+                    ttl: 64,
+                }) {
                     log::debug!(
                         "Failed to send serialized encrypted keepalive_serialized message: {e}"
                     );
@@ -481,7 +551,11 @@ impl Session {
         let message = RawMessage::Encrypted(encrypted[..len].to_vec());
         let serialized = bincode::serialize(&message)?;
         let packet = SessionPacket::new(self.id, serialized);
-        self.sender.send((self.remote_addr, packet, 64))?;
+        self.sender.send(Outgoing {
+            dest: self.remote_addr,
+            packet,
+            ttl: 64,
+        })?;
         Ok(())
     }
     pub fn recv(&mut self) -> Option<Receiving> {

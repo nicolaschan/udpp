@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::{
     session::{
-        PendingSessionInitiator, PendingSessionPoker, PendingSessionResponder, Receiving, Session,
-        SessionId, SessionPacket, SessionResult,
+        IncomingOutcome, Outgoing, PendingSessionInitiator, PendingSessionPoker,
+        PendingSessionResponder, Receiving, Session, SessionId, SessionPacket, SessionResult,
     },
     snow_types::{SnowInitiator, SnowKeypair, SnowResponder},
     veq::ConnectionInfo,
@@ -47,7 +47,7 @@ type PendingSessionResponderWakers = (
 
 #[derive(Clone)]
 pub struct Handler {
-    outgoing_sender: UnboundedSender<(SocketAddr, SessionPacket, u32)>,
+    outgoing_sender: UnboundedSender<Outgoing>,
     pending_sessions_poker: Arc<Mutex<HashMap<SessionId, PendingSessionPokerWakers>>>,
     pending_sessions_initiator: Arc<Mutex<HashMap<SessionId, PendingSessionInitiatorWakers>>>,
     pending_sessions_responder: Arc<Mutex<HashMap<SessionId, PendingSessionResponderWakers>>>,
@@ -55,13 +55,11 @@ pub struct Handler {
     keypair: Arc<SnowKeypair>,
 }
 
-type PacketSender = UnboundedSender<(SocketAddr, SessionPacket, u32)>;
-type PacketReceiver = UnboundedReceiver<(SocketAddr, SessionPacket, u32)>;
+type PacketSender = UnboundedSender<Outgoing>;
+type PacketReceiver = UnboundedReceiver<Outgoing>;
 
 impl Handler {
-    pub fn new(
-        keypair: SnowKeypair,
-    ) -> (Handler, UnboundedReceiver<(SocketAddr, SessionPacket, u32)>) {
+    pub fn new(keypair: SnowKeypair) -> (Handler, UnboundedReceiver<Outgoing>) {
         let (outgoing_sender, outgoing_receiver): (PacketSender, PacketReceiver) =
             unbounded_channel();
         (
@@ -83,13 +81,12 @@ impl Handler {
     ) -> Result<(), bincode::Error> {
         let packet: SessionPacket = bincode::deserialize(&data[..])?;
         let id = packet.id;
-        if let Some((mut pending_session, one_time_id, sender, wakers)) = {
+        if let Some((pending_session, one_time_id, sender, wakers)) = {
             let mut guard = self.pending_sessions_poker.lock().await;
             guard.remove(&packet.id)
         } {
-            pending_session.handle_incoming(src, &packet).await;
-            if pending_session.is_ready() {
-                match pending_session.responder().await {
+            match pending_session.handle_incoming(src, &packet).await {
+                IncomingOutcome::Ready(ready) => match ready.into_responder().await {
                     Ok(session) => {
                         let mut guard = self.pending_sessions_responder.lock().await;
                         guard.insert(id, (session, one_time_id, sender, wakers));
@@ -97,20 +94,20 @@ impl Handler {
                     Err(e) => {
                         log::debug!("PendingSessionPoker responder() failed with {e}");
                     }
+                },
+                IncomingOutcome::Rejected(pending_session) => {
+                    let mut guard = self.pending_sessions_poker.lock().await;
+                    guard.insert(id, (pending_session, one_time_id, sender, wakers));
                 }
-            } else {
-                let mut guard = self.pending_sessions_poker.lock().await;
-                guard.insert(id, (pending_session, one_time_id, sender, wakers));
             }
             return Ok(());
         }
-        if let Some((mut pending_session, one_time_id, sender, wakers)) = {
+        if let Some((pending_session, one_time_id, sender, wakers)) = {
             let mut guard = self.pending_sessions_initiator.lock().await;
             guard.remove(&packet.id)
         } {
-            pending_session.handle_incoming(src, &packet).await;
-            if pending_session.is_ready() {
-                match pending_session.session().await {
+            match pending_session.handle_incoming(src, &packet).await {
+                IncomingOutcome::Ready(ready) => match ready.into_session().await {
                     Ok(SessionResult::Ok(session)) => {
                         if let Err(e) = self
                             .upgrade_session(id, one_time_id, session, sender, wakers)
@@ -126,22 +123,20 @@ impl Handler {
                     Err(e) => {
                         log::debug!("PendingSessionInitiator session() failed with {e}");
                     }
+                },
+                IncomingOutcome::Rejected(pending_session) => {
+                    let mut guard = self.pending_sessions_initiator.lock().await;
+                    guard.insert(id, (pending_session, one_time_id, sender, wakers));
                 }
-            } else {
-                let mut guard = self.pending_sessions_initiator.lock().await;
-                guard.insert(id, (pending_session, one_time_id, sender, wakers));
             }
             return Ok(());
         }
-        if let Some((mut pending_session, one_time_id, sender, wakers)) = {
+        if let Some((pending_session, one_time_id, sender, wakers)) = {
             let mut guard = self.pending_sessions_responder.lock().await;
             guard.remove(&packet.id)
         } {
-            if let Err(e) = pending_session.handle_incoming(src, &packet).await {
-                log::debug!("PendingSessionResponder handle_incoming() failed with {e}");
-            }
-            if pending_session.is_ready() {
-                match pending_session.session().await {
+            match pending_session.handle_incoming(src, &packet).await {
+                IncomingOutcome::Ready(ready) => match ready.into_session().await {
                     Ok(session) => {
                         if let Err(e) = self
                             .upgrade_session(id, one_time_id, session, sender, wakers)
@@ -153,10 +148,11 @@ impl Handler {
                     Err(e) => {
                         log::debug!("PendingSessionResponder session() failed with {e}");
                     }
+                },
+                IncomingOutcome::Rejected(pending_session) => {
+                    let mut guard = self.pending_sessions_responder.lock().await;
+                    guard.insert(id, (pending_session, one_time_id, sender, wakers));
                 }
-            } else {
-                let mut guard = self.pending_sessions_responder.lock().await;
-                guard.insert(id, (pending_session, one_time_id, sender, wakers));
             }
             return Ok(());
         }
