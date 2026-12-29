@@ -23,16 +23,10 @@ use uuid::Uuid;
 
 use crate::{
     handler::{Handler, SessionReady},
-    session::{RawMessage, SessionPacket},
+    session::{Outgoing, RawMessage, SessionPacket},
     snow_types::SnowKeypair,
     veq::ConnectionInfo,
 };
-
-struct Outgoing {
-    dest: SocketAddr,
-    packet: SessionPacket,
-    _ttl: u32,
-}
 
 struct Route {
     src: SocketAddr,
@@ -73,19 +67,14 @@ impl SwitchableDestination {
 }
 
 fn spawn_switchable_forwarder<F>(
-    mut outgoing: UnboundedReceiver<(SocketAddr, SessionPacket, u32)>,
+    mut outgoing: UnboundedReceiver<Outgoing>,
     destination: SwitchableDestination,
     mut route: F,
 ) where
     F: FnMut(Outgoing) -> Option<Route> + Send + 'static,
 {
     tokio::spawn(async move {
-        while let Some((dest, packet, ttl)) = outgoing.recv().await {
-            let outgoing = Outgoing {
-                dest,
-                packet,
-                _ttl: ttl,
-            };
+        while let Some(outgoing) = outgoing.recv().await {
             if let Some(Route { src, bytes, delay }) = route(outgoing) {
                 let Some(mut destination) = destination.0.lock().unwrap().clone() else {
                     continue;
@@ -103,11 +92,8 @@ fn spawn_switchable_forwarder<F>(
     });
 }
 
-fn spawn_forwarder<F>(
-    outgoing: UnboundedReceiver<(SocketAddr, SessionPacket, u32)>,
-    destination: Handler,
-    route: F,
-) where
+fn spawn_forwarder<F>(outgoing: UnboundedReceiver<Outgoing>, destination: Handler, route: F)
+where
     F: FnMut(Outgoing) -> Option<Route> + Send + 'static,
 {
     spawn_switchable_forwarder(outgoing, SwitchableDestination::new(destination), route);

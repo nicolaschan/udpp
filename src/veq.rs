@@ -16,7 +16,7 @@ use crate::{
     },
     handler::{Handler, OneTimeId},
     ip_discovery::discover_ips,
-    session::SessionId,
+    session::{Outgoing, SessionId},
     snow_types::{SnowKeypair, SnowPublicKey},
     transform::{Bidirectional, Chunker},
 };
@@ -96,7 +96,7 @@ impl VeqSocket {
 
         tokio::spawn(async move {
             loop {
-                if let Some((dest, packet, ttl)) = outgoing_receiver.recv().await {
+                if let Some(Outgoing { dest, packet, ttl }) = outgoing_receiver.recv().await {
                     let serialized = bincode::serialize(&packet);
                     if let Err(ref e) = &serialized {
                         log::debug!("Failed to serialize packet: {e}");
