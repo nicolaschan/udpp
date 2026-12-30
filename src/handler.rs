@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::{
     session::{
-        IncomingOutcome, Outgoing, PendingSessionInitiator, PendingSessionPoker,
-        PendingSessionResponder, Receiving, Session, SessionId, SessionPacket, SessionResult,
+        HandshakeTransition, Outgoing, PendingSessionInitiator, PendingSessionPoker,
+        PendingSessionResponder, Receiving, Session, SessionId, SessionPacket,
     },
     snow_types::{SnowInitiator, SnowKeypair, SnowResponder},
     veq::ConnectionInfo,
@@ -85,30 +85,28 @@ impl Handler {
             let mut guard = self.pending_sessions_poker.lock().await;
             guard.remove(&packet.id)
         } {
-            match pending_session.handle_incoming(src, &packet).await {
-                IncomingOutcome::Ready(ready) => match ready.into_responder().await {
-                    Ok(session) => {
-                        log::debug!(
-                            "PendingSessionPoker -> PendingSessionResponder session={} src={} remote_addr={}",
-                            id,
-                            src,
-                            session.remote_addr()
-                        );
-                        let mut guard = self.pending_sessions_responder.lock().await;
-                        guard.insert(id, (session, one_time_id, sender, wakers));
-                    }
-                    Err(e) => {
-                        log::debug!(
-                            "PendingSessionPoker responder() failed session={} src={} packet_len={} with {e:#}",
-                            id,
-                            src,
-                            packet.data.len()
-                        );
-                    }
-                },
-                IncomingOutcome::Rejected(pending_session) => {
+            match pending_session.handle_incoming(src, &packet) {
+                Ok(HandshakeTransition::Advance(session)) => {
+                    log::debug!(
+                        "PendingSessionPoker -> PendingSessionResponder session={} src={} remote_addr={}",
+                        id,
+                        src,
+                        session.remote_addr()
+                    );
+                    let mut guard = self.pending_sessions_responder.lock().await;
+                    guard.insert(id, (session, one_time_id, sender, wakers));
+                }
+                Ok(HandshakeTransition::Reject(pending_session)) => {
                     let mut guard = self.pending_sessions_poker.lock().await;
                     guard.insert(id, (pending_session, one_time_id, sender, wakers));
+                }
+                Err(e) => {
+                    log::debug!(
+                        "PendingSessionPoker responder() failed session={} src={} packet_len={} with {e:#}",
+                        id,
+                        src,
+                        packet.data.len()
+                    );
                 }
             }
             return Ok(());
@@ -117,37 +115,31 @@ impl Handler {
             let mut guard = self.pending_sessions_initiator.lock().await;
             guard.remove(&packet.id)
         } {
-            match pending_session.handle_incoming(src, &packet).await {
-                IncomingOutcome::Ready(ready) => match ready.into_session().await {
-                    Ok(SessionResult::Ok(session)) => {
-                        if let Err(e) = self
-                            .upgrade_session(id, one_time_id, session, sender, wakers)
-                            .await
-                        {
-                            log::debug!(
-                                "Handler upgrade_session() failed session={} src={} packet_len={} err={e:#}",
-                                id,
-                                src,
-                                packet.data.len()
-                            );
-                        }
-                    }
-                    Ok(SessionResult::Err(pending_session)) => {
-                        let mut guard = self.pending_sessions_initiator.lock().await;
-                        guard.insert(id, (pending_session, one_time_id, sender, wakers));
-                    }
-                    Err(e) => {
+            match pending_session.handle_incoming(src, &packet) {
+                Ok(HandshakeTransition::Advance(session)) => {
+                    if let Err(e) = self
+                        .upgrade_session(id, one_time_id, session, sender, wakers)
+                        .await
+                    {
                         log::debug!(
-                            "PendingSessionInitiator session() failed session={} src={} packet_len={} with {e:#}",
+                            "Handler upgrade_session() failed session={} src={} packet_len={} err={e:#}",
                             id,
                             src,
                             packet.data.len()
                         );
                     }
-                },
-                IncomingOutcome::Rejected(pending_session) => {
+                }
+                Ok(HandshakeTransition::Reject(pending_session)) => {
                     let mut guard = self.pending_sessions_initiator.lock().await;
                     guard.insert(id, (pending_session, one_time_id, sender, wakers));
+                }
+                Err(e) => {
+                    log::debug!(
+                        "PendingSessionInitiator session() failed session={} src={} packet_len={} with {e:#}",
+                        id,
+                        src,
+                        packet.data.len()
+                    );
                 }
             }
             return Ok(());
@@ -156,31 +148,26 @@ impl Handler {
             let mut guard = self.pending_sessions_responder.lock().await;
             guard.remove(&packet.id)
         } {
-            match pending_session.handle_incoming(src, &packet).await {
-                IncomingOutcome::Ready(ready) => match ready.into_session().await {
-                    Ok(session) => {
-                        if let Err(e) = self
-                            .upgrade_session(id, one_time_id, session, sender, wakers)
-                            .await
-                        {
-                            log::debug!(
-                                "Handler upgrade_session() failed session={} err={e:#}",
-                                id
-                            );
-                        }
+            match pending_session.handle_incoming(src, &packet) {
+                Ok(HandshakeTransition::Advance(session)) => {
+                    if let Err(e) = self
+                        .upgrade_session(id, one_time_id, session, sender, wakers)
+                        .await
+                    {
+                        log::debug!("Handler upgrade_session() failed session={} err={e:#}", id);
                     }
-                    Err(e) => {
-                        log::debug!(
-                            "PendingSessionResponder session() failed session={} src={} packet_len={} err={e:#}",
-                            id,
-                            src,
-                            packet.data.len()
-                        );
-                    }
-                },
-                IncomingOutcome::Rejected(pending_session) => {
+                }
+                Ok(HandshakeTransition::Reject(pending_session)) => {
                     let mut guard = self.pending_sessions_responder.lock().await;
                     guard.insert(id, (pending_session, one_time_id, sender, wakers));
+                }
+                Err(e) => {
+                    log::debug!(
+                        "PendingSessionResponder session() failed session={} src={} packet_len={} err={e:#}",
+                        id,
+                        src,
+                        packet.data.len()
+                    );
                 }
             }
             return Ok(());
@@ -255,7 +242,7 @@ impl Handler {
         self.remove_session(id, None).await;
         let initiator = SnowInitiator::new(&self.keypair, &info.public_key)?;
         let pending =
-            PendingSessionInitiator::new(self.outgoing_sender.clone(), id, info, initiator).await;
+            PendingSessionInitiator::new(self.outgoing_sender.clone(), id, info, initiator);
         let wakers = Arc::new(std::sync::Mutex::new(vec![]));
         let mut guard = self.pending_sessions_initiator.lock().await;
         let (sender, receiver) = broadcast::channel(10);
@@ -278,8 +265,7 @@ impl Handler {
     ) -> Result<SessionReady, snow::Error> {
         self.remove_session(id, None).await;
         let responder = SnowResponder::new(&self.keypair, &info.public_key)?;
-        let poking =
-            PendingSessionPoker::new(self.outgoing_sender.clone(), id, info, responder).await;
+        let poking = PendingSessionPoker::new(self.outgoing_sender.clone(), id, info, responder);
         let wakers = Arc::new(std::sync::Mutex::new(vec![]));
         let mut guard = self.pending_sessions_poker.lock().await;
         let (sender, receiver) = broadcast::channel(10);
