@@ -16,19 +16,28 @@ const TRANSPORT_TAG_LEN: usize = 16;
 // Noise's maximum message length (snow's private `constants::MAXMSGLEN`).
 const MAX_MESSAGE_LEN: usize = 65535;
 
-pub(crate) enum ReceiveResponseResult {
-    Ok(LossyTransportState),
-    Err(Box<SnowInitiator>),
+pub(crate) enum SnowTransition<A, R> {
+    Advance(A),
+    Reject(R),
 }
 
-impl ReceiveResponseResult {
-    pub(crate) fn unwrap(self) -> LossyTransportState {
-        match self {
-            ReceiveResponseResult::Ok(state) => state,
-            ReceiveResponseResult::Err(_) => panic!("unwrap called on Err"),
-        }
-    }
+pub(crate) struct RejectedResponse {
+    pub(crate) initiator: SnowInitiator,
+    pub(crate) error: anyhow::Error,
 }
+
+pub(crate) struct RejectedInitiation {
+    pub(crate) responder: SnowResponder,
+    pub(crate) error: anyhow::Error,
+}
+
+pub(crate) struct ResponderAdvance {
+    pub(crate) transport: LossyTransportState,
+    pub(crate) response: SnowResponse,
+}
+
+pub(crate) type InitiatorTransition = SnowTransition<LossyTransportState, RejectedResponse>;
+pub(crate) type ResponderTransition = SnowTransition<ResponderAdvance, RejectedInitiation>;
 
 struct ReplayWindow {
     size: usize,
@@ -212,14 +221,15 @@ impl SnowInitiator {
     pub(crate) fn receive_response(
         mut self,
         response: SnowResponse,
-    ) -> Result<ReceiveResponseResult, snow::Error> {
+    ) -> anyhow::Result<InitiatorTransition> {
         let mut buf = vec![0u8; MAX_MESSAGE_LEN];
-        let result = self.state.read_message(&response.bytes, &mut buf);
-        if let Err(e) = result {
-            log::error!("Decryption error while trying to establish session: {}", e);
-            return Ok(ReceiveResponseResult::Err(Box::new(self)));
+        if let Err(error) = self.state.read_message(&response.bytes, &mut buf) {
+            return Ok(SnowTransition::Reject(RejectedResponse {
+                initiator: self,
+                error: error.into(),
+            }));
         }
-        Ok(ReceiveResponseResult::Ok(
+        Ok(SnowTransition::Advance(
             LossyTransportState::from_stateless(self.state.into_stateless_transport_mode()?),
         ))
     }
@@ -248,36 +258,45 @@ impl SnowResponder {
     pub(crate) fn response(
         mut self,
         initiation: SnowInitiation,
-    ) -> Result<(LossyTransportState, SnowResponse), snow::Error> {
+    ) -> anyhow::Result<ResponderTransition> {
         let mut temp = vec![0u8; MAX_MESSAGE_LEN];
-        self.state.read_message(&initiation.bytes, &mut temp)?;
+        if let Err(error) = self.state.read_message(&initiation.bytes, &mut temp) {
+            return Ok(SnowTransition::Reject(RejectedInitiation {
+                responder: self,
+                error: error.into(),
+            }));
+        }
         let len = self.state.write_message(&[], &mut temp)?;
         temp.truncate(len);
         let response = SnowResponse { bytes: temp };
         let transport =
             LossyTransportState::from_stateless(self.state.into_stateless_transport_mode()?);
-        Ok((transport, response))
+        Ok(SnowTransition::Advance(ResponderAdvance {
+            transport,
+            response,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        LossyTransportState, ReceiveResponseResult, SnowInitiator, SnowKeypair, SnowResponder,
-        SnowResponse,
+        InitiatorTransition, LossyTransportState, ResponderTransition, SnowInitiation,
+        SnowInitiator, SnowKeypair, SnowResponder, SnowResponse, SnowTransition,
     };
 
-    fn advance_initiator(result: ReceiveResponseResult) -> LossyTransportState {
-        match result {
-            ReceiveResponseResult::Ok(transport) => transport,
-            ReceiveResponseResult::Err(_) => panic!("initiator rejected valid response"),
+    fn advance_initiator(transition: InitiatorTransition) -> LossyTransportState {
+        match transition {
+            SnowTransition::Advance(transport) => transport,
+            SnowTransition::Reject(_) => panic!("initiator rejected valid response"),
         }
     }
 
-    fn advance_responder(
-        result: (LossyTransportState, SnowResponse),
-    ) -> (LossyTransportState, SnowResponse) {
-        result
+    fn advance_responder(transition: ResponderTransition) -> (LossyTransportState, SnowResponse) {
+        match transition {
+            SnowTransition::Advance(advance) => (advance.transport, advance.response),
+            SnowTransition::Reject(_) => panic!("responder rejected valid initiation"),
+        }
     }
 
     fn connected_transports() -> (LossyTransportState, LossyTransportState) {
@@ -317,6 +336,50 @@ mod tests {
     }
 
     #[test]
+    fn test_responder_recovers_after_invalid_initiation() {
+        let keypair1 = SnowKeypair::new().unwrap();
+        let keypair2 = SnowKeypair::new().unwrap();
+        let initiator = SnowInitiator::new(&keypair1, &keypair2.public()).unwrap();
+        let mut responder = SnowResponder::new(&keypair2, &keypair1.public()).unwrap();
+
+        let initiation = initiator.initiation();
+        let len = initiation.bytes.len();
+        let mut bit_flipped_head = initiation.clone();
+        bit_flipped_head.bytes[0] ^= 0xff;
+        let mut bit_flipped_tail = initiation.clone();
+        *bit_flipped_tail.bytes.last_mut().unwrap() ^= 0xff;
+        let invalid_initiations = [
+            SnowInitiation { bytes: Vec::new() },
+            SnowInitiation {
+                bytes: initiation.bytes[..1].to_vec(),
+            },
+            SnowInitiation {
+                bytes: initiation.bytes[..len / 2].to_vec(),
+            },
+            SnowInitiation {
+                bytes: initiation.bytes[..len - 1].to_vec(),
+            },
+            SnowInitiation {
+                bytes: vec![0xff; len],
+            },
+            bit_flipped_head,
+            bit_flipped_tail,
+        ];
+
+        for invalid_initiation in invalid_initiations {
+            responder = match responder.response(invalid_initiation).unwrap() {
+                SnowTransition::Reject(rejection) => rejection.responder,
+                SnowTransition::Advance(_) => panic!("invalid initiation was accepted"),
+            };
+        }
+
+        let (mut transport2, response) = advance_responder(responder.response(initiation).unwrap());
+        let mut transport1 = advance_initiator(initiator.receive_response(response).unwrap());
+        let encrypted = transport1.write_message(b"recovered").unwrap();
+        assert_eq!(transport2.read_message(&encrypted).unwrap(), b"recovered");
+    }
+
+    #[test]
     fn test_initiator_recovers_after_invalid_response() {
         let keypair1 = SnowKeypair::new().unwrap();
         let keypair2 = SnowKeypair::new().unwrap();
@@ -350,13 +413,13 @@ mod tests {
 
         for invalid_response in invalid_responses {
             initiator = match initiator.receive_response(invalid_response).unwrap() {
-                ReceiveResponseResult::Err(initiator) => *initiator,
-                ReceiveResponseResult::Ok(_) => panic!("invalid response was accepted"),
+                SnowTransition::Reject(rejection) => rejection.initiator,
+                SnowTransition::Advance(_) => panic!("invalid response was accepted"),
             };
         }
         assert!(matches!(
             initiator.receive_response(response).unwrap(),
-            ReceiveResponseResult::Ok(_)
+            SnowTransition::Advance(_)
         ));
     }
 

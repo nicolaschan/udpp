@@ -20,23 +20,26 @@ use crate::{
         PendingSessionResponder, RawMessage, SessionId, SessionPacket,
     },
     snow_types::{
-        LossyTransportState, ReceiveResponseResult, SnowInitiator, SnowKeypair, SnowResponder,
-        SnowResponse,
+        InitiatorTransition, LossyTransportState, ResponderTransition, SnowInitiator, SnowKeypair,
+        SnowResponder, SnowResponse,
     },
     veq::{ConnectionInfo, VeqSessionAlias, VeqSocket},
 };
 
-fn expect_initiator_advance(result: ReceiveResponseResult) -> LossyTransportState {
-    match result {
-        ReceiveResponseResult::Ok(transport) => transport,
-        ReceiveResponseResult::Err(_) => panic!("initiator rejected valid response"),
+fn expect_initiator_advance(transition: InitiatorTransition) -> LossyTransportState {
+    match transition {
+        InitiatorTransition::Advance(transport) => transport,
+        InitiatorTransition::Reject(_) => panic!("initiator rejected valid response"),
     }
 }
 
 fn expect_responder_advance(
-    result: (LossyTransportState, SnowResponse),
+    transition: ResponderTransition,
 ) -> (LossyTransportState, SnowResponse) {
-    result
+    match transition {
+        ResponderTransition::Advance(advance) => (advance.transport, advance.response),
+        ResponderTransition::Reject(_) => panic!("responder rejected valid initiation"),
+    }
 }
 
 async fn get_conns() -> (VeqSessionAlias, VeqSessionAlias) {
