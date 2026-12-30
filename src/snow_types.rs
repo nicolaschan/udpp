@@ -85,11 +85,11 @@ impl LossyTransportState {
             return Err(snow::Error::Input.into());
         }
         let nonce = self.next_nonce;
-        self.next_nonce += 1;
         let mut encrypted = vec![0u8; payload.len() + TRANSPORT_TAG_LEN];
         let len = self
             .stateless
             .write_message(nonce, payload, &mut encrypted)?;
+        self.next_nonce += 1;
         encrypted.truncate(len);
         let nonced = Nonced {
             nonce,
@@ -113,7 +113,6 @@ impl LossyTransportState {
                 self.replay.size
             ));
         }
-        self.replay.record(nonce);
         if data.len() > MAX_MESSAGE_LEN {
             return Err(snow::Error::Input.into());
         }
@@ -122,6 +121,7 @@ impl LossyTransportState {
             .stateless
             .read_message(nonce, &data, &mut message)
             .with_context(|| format!("transport decryption failed nonce={nonce}"))?;
+        self.replay.record(nonce);
         message.truncate(len);
         Ok(message)
     }
