@@ -306,100 +306,58 @@ impl Handler {
         debug!("Removing session id={:?} one_time_id={:?}", id, one_time_id);
         {
             let mut established_sessions = self.established_sessions.lock().await;
-            if let Some(ref one_time_id) = &one_time_id {
-                if let Some((ref current_one_time_id, _)) = established_sessions.get(&id) {
-                    if one_time_id == current_one_time_id {
-                        debug!(
-                            "Removing established session id={:?} one_time_id={:?}",
-                            id, one_time_id
-                        );
-                        established_sessions.remove(&id);
-                    }
-                }
-            } else {
+            if one_time_id.as_ref().is_none_or(|wanted| {
+                established_sessions
+                    .get(&id)
+                    .is_some_and(|(current_one_time_id, _)| wanted == current_one_time_id)
+            }) {
                 debug!(
                     "Removing established session id={:?} one_time_id={:?}",
                     id, one_time_id
                 );
-                established_sessions.remove(&id);
+                let _ = established_sessions.remove(&id);
             }
         }
         {
             let mut responder = self.pending_sessions_responder.lock().await;
-            if let Some(ref one_time_id) = &one_time_id {
-                if let Some((_, ref current_one_time_id, _, _)) = responder.get(&id) {
-                    if one_time_id == current_one_time_id {
-                        debug!(
-                            "Removing responding session id={:?} one_time_id={:?}",
-                            id, one_time_id
-                        );
-                        responder.remove(&id).map(|(mut r, _id, _sender, _waker)| {
-                            r.abort();
-                            (r, _id, _sender, _waker)
-                        });
-                    }
-                }
-            } else {
+            if one_time_id.as_ref().is_none_or(|wanted| {
+                responder
+                    .get(&id)
+                    .is_some_and(|(_, current_one_time_id, _, _)| wanted == current_one_time_id)
+            }) {
                 debug!(
                     "Removing responding session id={:?} one_time_id={:?}",
                     id, one_time_id
                 );
-                responder.remove(&id).map(|(mut r, _id, _sender, _waker)| {
-                    r.abort();
-                    (r, _id, _sender, _waker)
-                });
+                let _ = responder.remove(&id);
             }
         }
         {
             let mut pokers = self.pending_sessions_poker.lock().await;
-            if let Some(ref one_time_id) = &one_time_id {
-                if let Some((_, ref current_one_time_id, _, _)) = pokers.get(&id) {
-                    if one_time_id == current_one_time_id {
-                        debug!(
-                            "Removing poker session id={:?} one_time_id={:?}",
-                            id, one_time_id
-                        );
-                        pokers.remove(&id).map(|(mut r, _id, _sender, _waker)| {
-                            r.abort();
-                            (r, _id, _sender, _waker)
-                        });
-                    }
-                }
-            } else {
+            if one_time_id.as_ref().is_none_or(|wanted| {
+                pokers
+                    .get(&id)
+                    .is_some_and(|(_, current_one_time_id, _, _)| wanted == current_one_time_id)
+            }) {
                 debug!(
                     "Removing poker session id={:?} one_time_id={:?}",
                     id, one_time_id
                 );
-                pokers.remove(&id).map(|(mut r, _id, _sender, _waker)| {
-                    r.abort();
-                    (r, _id, _sender, _waker)
-                });
+                let _ = pokers.remove(&id);
             }
         }
         {
             let mut initiating = self.pending_sessions_initiator.lock().await;
-            if let Some(ref one_time_id) = &one_time_id {
-                if let Some((_, ref current_one_time_id, _, _)) = initiating.get(&id) {
-                    if one_time_id == current_one_time_id {
-                        debug!(
-                            "Removing initiating session id={:?} one_time_id={:?}",
-                            id, one_time_id
-                        );
-                        initiating.remove(&id).map(|(mut r, _id, _sender, _waker)| {
-                            r.abort();
-                            (r, _id, _sender, _waker)
-                        });
-                    }
-                }
-            } else {
+            if one_time_id.as_ref().is_none_or(|wanted| {
+                initiating
+                    .get(&id)
+                    .is_some_and(|(_, current_one_time_id, _, _)| wanted == current_one_time_id)
+            }) {
                 debug!(
                     "Removing initiating session id={:?} one_time_id={:?}",
                     id, one_time_id
                 );
-                initiating.remove(&id).map(|(mut r, _id, _sender, _waker)| {
-                    r.abort();
-                    (r, _id, _sender, _waker)
-                });
+                let _ = initiating.remove(&id);
             }
         }
     }
