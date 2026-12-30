@@ -262,7 +262,7 @@ impl<T: Bidirectional> VeqSession<T> {
     pub async fn recv(&mut self) -> Result<Vec<u8>, VeqError> {
         self.delegate.recv().await
     }
-    pub async fn remote_addr(&self) -> SocketAddr {
+    pub fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
     }
 }

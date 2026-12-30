@@ -7,11 +7,11 @@ use snow::{Builder, HandshakeState, StatelessTransportState};
 use tokio::sync::Mutex;
 
 static NOISE_PARAMS: &str = "Noise_KKhfs_25519+Kyber1024_XChaChaPoly_BLAKE2b";
-pub fn builder<'a>() -> Builder<'a> {
+pub(crate) fn builder<'a>() -> Builder<'a> {
     snow::Builder::new(NOISE_PARAMS.parse().unwrap())
 }
 
-pub struct LossyTransportState {
+pub(crate) struct LossyTransportState {
     stateless: StatelessTransportState,
     size: usize,
     next_nonce: Arc<Mutex<u64>>,
@@ -19,13 +19,13 @@ pub struct LossyTransportState {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct Nonced(u64, Vec<u8>);
+struct Nonced(u64, Vec<u8>);
 
 impl LossyTransportState {
-    pub fn from_stateless(stateless: StatelessTransportState) -> LossyTransportState {
+    pub(crate) fn from_stateless(stateless: StatelessTransportState) -> LossyTransportState {
         LossyTransportState::new(stateless, 1)
     }
-    pub fn new(stateless: StatelessTransportState, size: usize) -> LossyTransportState {
+    pub(crate) fn new(stateless: StatelessTransportState, size: usize) -> LossyTransportState {
         LossyTransportState {
             stateless,
             size,
@@ -34,7 +34,7 @@ impl LossyTransportState {
         }
     }
 
-    pub async fn write_message(
+    pub(crate) async fn write_message(
         &mut self,
         payload: &[u8],
         message: &mut [u8],
@@ -55,7 +55,7 @@ impl LossyTransportState {
         Ok(len)
     }
 
-    pub async fn read_message(
+    pub(crate) async fn read_message(
         &mut self,
         payload: &[u8],
         message: &mut [u8],
@@ -113,7 +113,7 @@ impl SnowKeypair {
     pub fn private(&self) -> SnowPrivateKey {
         self.1.clone()
     }
-    pub fn builder(&self) -> Builder<'_> {
+    pub(crate) fn builder(&self) -> Builder<'_> {
         builder().local_private_key(&self.1 .0).unwrap()
     }
 }
@@ -125,18 +125,18 @@ impl Default for SnowKeypair {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SnowInitiation(Vec<u8>);
+pub(crate) struct SnowInitiation(Vec<u8>);
 
 #[derive(Debug)]
-pub struct SnowInitiator(HandshakeState, SnowInitiation);
+pub(crate) struct SnowInitiator(HandshakeState, SnowInitiation);
 
-pub enum ReceiveResponseResult {
+pub(crate) enum ReceiveResponseResult {
     Ok(LossyTransportState),
     Err(Box<SnowInitiator>),
 }
 
 impl ReceiveResponseResult {
-    pub fn unwrap(self) -> LossyTransportState {
+    pub(crate) fn unwrap(self) -> LossyTransportState {
         match self {
             ReceiveResponseResult::Ok(state) => state,
             ReceiveResponseResult::Err(_) => panic!("unwrap called on Err"),
@@ -145,7 +145,7 @@ impl ReceiveResponseResult {
 }
 
 impl SnowInitiator {
-    pub fn new(
+    pub(crate) fn new(
         keypair: &SnowKeypair,
         remote_public_key: &SnowPublicKey,
     ) -> Result<SnowInitiator, snow::Error> {
@@ -158,10 +158,10 @@ impl SnowInitiator {
         let message = SnowInitiation(buf[..len].to_vec());
         Ok(SnowInitiator(state, message))
     }
-    pub fn initiation(&self) -> SnowInitiation {
+    pub(crate) fn initiation(&self) -> SnowInitiation {
         self.1.clone()
     }
-    pub fn receive_response(
+    pub(crate) fn receive_response(
         mut self,
         response: SnowResponse,
     ) -> Result<ReceiveResponseResult, snow::Error> {
@@ -178,12 +178,12 @@ impl SnowInitiator {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct SnowResponse(Vec<u8>);
+pub(crate) struct SnowResponse(Vec<u8>);
 
-pub struct SnowResponder(HandshakeState);
+pub(crate) struct SnowResponder(HandshakeState);
 
 impl SnowResponder {
-    pub fn new(
+    pub(crate) fn new(
         keypair: &SnowKeypair,
         remote_public_key: &SnowPublicKey,
     ) -> Result<SnowResponder, snow::Error> {
@@ -193,7 +193,7 @@ impl SnowResponder {
             .build_responder()?;
         Ok(SnowResponder(state))
     }
-    pub fn response(
+    pub(crate) fn response(
         mut self,
         initiation: SnowInitiation,
     ) -> Result<(LossyTransportState, SnowResponse), snow::Error> {
@@ -211,7 +211,7 @@ impl SnowResponder {
 
 #[cfg(test)]
 mod tests {
-    use super::{SnowInitiator, SnowKeypair, SnowResponder};
+    use super::{ReceiveResponseResult, SnowInitiator, SnowKeypair, SnowResponder, SnowResponse};
 
     #[tokio::test]
     async fn test_initiator_to_responder() {
@@ -361,5 +361,76 @@ mod tests {
             .read_message(&encrypted_buf[..encrypted_len], &mut result_buf)
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    async fn test_initiator_recovers_after_invalid_response() {
+        let keypair1 = SnowKeypair::new().unwrap();
+        let keypair2 = SnowKeypair::new().unwrap();
+        let initiator = SnowInitiator::new(&keypair1, &keypair2.public()).unwrap();
+        let responder = SnowResponder::new(&keypair2, &keypair1.public()).unwrap();
+        let (_, response) = responder.response(initiator.initiation()).unwrap();
+
+        let mut initiator = initiator;
+        let len = response.0.len();
+        let mut bit_flipped_head = response.clone();
+        bit_flipped_head.0[0] ^= 0xff;
+        let mut bit_flipped_tail = response.clone();
+        *bit_flipped_tail.0.last_mut().unwrap() ^= 0xff;
+        let invalid_responses = [
+            SnowResponse(Vec::new()),
+            SnowResponse(response.0[..1].to_vec()),
+            SnowResponse(response.0[..len / 2].to_vec()),
+            SnowResponse(response.0[..len - 1].to_vec()),
+            SnowResponse(vec![0xff; len]),
+            bit_flipped_head,
+            bit_flipped_tail,
+        ];
+
+        for invalid_response in invalid_responses {
+            initiator = match initiator.receive_response(invalid_response).unwrap() {
+                ReceiveResponseResult::Err(initiator) => *initiator,
+                ReceiveResponseResult::Ok(_) => panic!("invalid response was accepted"),
+            };
+        }
+        assert!(matches!(
+            initiator.receive_response(response),
+            Ok(ReceiveResponseResult::Ok(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_failed_decrypt_does_not_consume_nonce() {
+        let keypair1 = SnowKeypair::new().unwrap();
+        let keypair2 = SnowKeypair::new().unwrap();
+        let initiator = SnowInitiator::new(&keypair1, &keypair2.public()).unwrap();
+        let responder = SnowResponder::new(&keypair2, &keypair1.public()).unwrap();
+        let initiation = initiator.initiation();
+        let (mut transport2, response) = responder.response(initiation).unwrap();
+        let mut transport1 = initiator.receive_response(response).unwrap().unwrap();
+
+        let data = b"hello".to_vec();
+        let mut encrypted = [0u8; 65535];
+        let len = transport1
+            .write_message(&data, &mut encrypted)
+            .await
+            .unwrap();
+        let encrypted = encrypted[..len].to_vec();
+        let mut corrupted = encrypted.clone();
+        *corrupted.last_mut().unwrap() ^= 0xff;
+        let mut output = [0u8; 65535];
+
+        assert!(transport2
+            .read_message(&corrupted, &mut output)
+            .await
+            .is_err());
+        let len = transport2
+            .read_message(&encrypted, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(&output[..len], data.as_slice());
+        assert!(transport2
+            .read_message(&encrypted, &mut output)
+            .await
+            .is_err());
     }
 }

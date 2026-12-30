@@ -54,7 +54,7 @@ async fn main() {
         .connect(peer_data.id, peer_data.conn_info)
         .await
         .unwrap();
-    eprintln!("Connected to {}", conn.remote_addr().await);
+    eprintln!("Connected to {}", conn.remote_addr());
 
     let mut conn_clone = conn.clone();
     tokio::spawn(async move {

@@ -26,29 +26,29 @@ use crate::{
     veq::{ConnectionInfo, VeqError},
 };
 
-pub type SessionId = Uuid;
+pub(crate) type SessionId = Uuid;
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct SessionPacket {
-    pub id: SessionId,
-    pub data: Vec<u8>,
+pub(crate) struct SessionPacket {
+    pub(crate) id: SessionId,
+    pub(crate) data: Vec<u8>,
 }
 
 impl SessionPacket {
-    pub fn new(id: SessionId, data: Vec<u8>) -> SessionPacket {
+    pub(crate) fn new(id: SessionId, data: Vec<u8>) -> SessionPacket {
         SessionPacket { id, data }
     }
 }
 
 #[derive(Debug)]
-pub struct Outgoing {
-    pub dest: SocketAddr,
-    pub packet: SessionPacket,
-    pub ttl: u32,
+pub(crate) struct Outgoing {
+    pub(crate) dest: SocketAddr,
+    pub(crate) packet: SessionPacket,
+    pub(crate) ttl: u32,
 }
 
 #[derive(Deserialize, Serialize)]
-pub enum RawMessage {
+pub(crate) enum RawMessage {
     HandshakePoke,
     HandshakeInitiation(SnowInitiation),
     HandshakeResponse(SnowResponse),
@@ -67,7 +67,7 @@ impl RawMessage {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub enum Message {
+pub(crate) enum Message {
     Keepalive,
     Payload(Vec<u8>),
 }
@@ -81,18 +81,17 @@ impl Message {
     }
 }
 
-pub enum IncomingOutcome<R, P> {
+pub(crate) enum IncomingOutcome<R, P> {
     Ready(R),
     Rejected(P),
 }
 
-pub type PokerIncomingOutcome = IncomingOutcome<ReadyPoker, PendingSessionPoker>;
-pub type InitiatorIncomingOutcome = IncomingOutcome<ReadyInitiator, PendingSessionInitiator>;
-pub type ResponderIncomingOutcome = IncomingOutcome<ReadyResponder, PendingSessionResponder>;
+pub(crate) type PokerIncomingOutcome = IncomingOutcome<ReadyPoker, PendingSessionPoker>;
+pub(crate) type InitiatorIncomingOutcome = IncomingOutcome<ReadyInitiator, PendingSessionInitiator>;
+pub(crate) type ResponderIncomingOutcome = IncomingOutcome<ReadyResponder, PendingSessionResponder>;
 
-pub struct PendingSessionPoker {
+pub(crate) struct PendingSessionPoker {
     handle: JoinHandle<()>,
-    waker: Arc<Mutex<Option<Waker>>>,
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     responder: SnowResponder,
@@ -101,7 +100,7 @@ pub struct PendingSessionPoker {
 }
 
 impl PendingSessionPoker {
-    pub async fn new(
+    pub(crate) async fn new(
         sender: UnboundedSender<Outgoing>,
         id: SessionId,
         conn_info: ConnectionInfo,
@@ -143,7 +142,6 @@ impl PendingSessionPoker {
         });
         PendingSessionPoker {
             handle,
-            waker: Arc::new(Mutex::new(None)),
             id,
             sender,
             responder,
@@ -197,7 +195,7 @@ impl PendingSessionPoker {
         }
     }
 
-    pub async fn handle_incoming(
+    pub(crate) async fn handle_incoming(
         self,
         src: SocketAddr,
         packet: &SessionPacket,
@@ -206,12 +204,6 @@ impl PendingSessionPoker {
         match self.parse_incoming(packet) {
             Ok((packet_kind, initiation)) => {
                 self.log_ready(src, packet_len, packet_kind);
-                {
-                    let mut guard = self.waker.lock().unwrap();
-                    if let Some(waker) = guard.take() {
-                        waker.wake_by_ref();
-                    }
-                }
                 IncomingOutcome::Ready(ReadyPoker {
                     pending: self,
                     src,
@@ -225,7 +217,7 @@ impl PendingSessionPoker {
         }
     }
 
-    pub fn abort(&mut self) {
+    pub(crate) fn abort(&mut self) {
         self.handle.abort();
     }
 }
@@ -236,14 +228,14 @@ struct IncomingRejection {
     error: anyhow::Error,
 }
 
-pub struct ReadyPoker {
+pub(crate) struct ReadyPoker {
     pending: PendingSessionPoker,
     src: SocketAddr,
     initiation: SnowInitiation,
 }
 
 impl ReadyPoker {
-    pub async fn into_responder(self) -> anyhow::Result<PendingSessionResponder> {
+    pub(crate) async fn into_responder(self) -> anyhow::Result<PendingSessionResponder> {
         let PendingSessionPoker {
             handle,
             sender,
@@ -266,22 +258,21 @@ impl ReadyPoker {
     }
 }
 
-pub struct PendingSessionInitiator {
+pub(crate) struct PendingSessionInitiator {
     handle: JoinHandle<()>,
-    waker: Arc<Mutex<Option<Waker>>>,
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     initiator: SnowInitiator,
     started_at: Instant,
 }
 
-pub enum SessionResult<E> {
+pub(crate) enum SessionResult<E> {
     Ok(Session),
     Err(E),
 }
 
 impl PendingSessionInitiator {
-    pub async fn new(
+    pub(crate) async fn new(
         sender: UnboundedSender<Outgoing>,
         id: SessionId,
         conn_info: ConnectionInfo,
@@ -327,7 +318,6 @@ impl PendingSessionInitiator {
         });
         PendingSessionInitiator {
             handle,
-            waker: Arc::new(Mutex::new(None)),
             id,
             sender,
             initiator,
@@ -380,7 +370,7 @@ impl PendingSessionInitiator {
         }
     }
 
-    pub async fn handle_incoming(
+    pub(crate) async fn handle_incoming(
         self,
         src: SocketAddr,
         packet: &SessionPacket,
@@ -389,12 +379,6 @@ impl PendingSessionInitiator {
         match self.parse_incoming(packet) {
             Ok((packet_kind, response)) => {
                 self.log_ready(src, packet_len, packet_kind);
-                {
-                    let mut guard = self.waker.lock().unwrap();
-                    if let Some(waker) = guard.take() {
-                        waker.wake_by_ref();
-                    }
-                }
                 IncomingOutcome::Ready(ReadyInitiator {
                     pending: self,
                     src,
@@ -408,22 +392,23 @@ impl PendingSessionInitiator {
         }
     }
 
-    pub fn abort(&mut self) {
+    pub(crate) fn abort(&mut self) {
         self.handle.abort();
     }
 }
 
-pub struct ReadyInitiator {
+pub(crate) struct ReadyInitiator {
     pending: PendingSessionInitiator,
     src: SocketAddr,
     response: SnowResponse,
 }
 
 impl ReadyInitiator {
-    pub async fn into_session(self) -> anyhow::Result<SessionResult<PendingSessionInitiator>> {
+    pub(crate) async fn into_session(
+        self,
+    ) -> anyhow::Result<SessionResult<PendingSessionInitiator>> {
         let PendingSessionInitiator {
             handle,
-            waker,
             id,
             sender,
             initiator,
@@ -448,7 +433,6 @@ impl ReadyInitiator {
             ReceiveResponseResult::Err(initiator) => {
                 Ok(SessionResult::Err(PendingSessionInitiator {
                     handle,
-                    waker,
                     id,
                     sender,
                     initiator: *initiator,
@@ -459,10 +443,9 @@ impl ReadyInitiator {
     }
 }
 
-pub struct PendingSessionResponder {
+pub(crate) struct PendingSessionResponder {
     handle: JoinHandle<()>,
     remote_addr: SocketAddr,
-    waker: Arc<Mutex<Option<Waker>>>,
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     transport: LossyTransportState,
@@ -471,7 +454,7 @@ pub struct PendingSessionResponder {
 }
 
 impl PendingSessionResponder {
-    pub async fn new(
+    pub(crate) async fn new(
         sender: UnboundedSender<Outgoing>,
         id: SessionId,
         remote_addr: SocketAddr,
@@ -515,7 +498,6 @@ impl PendingSessionResponder {
         PendingSessionResponder {
             handle,
             remote_addr,
-            waker: Arc::new(Mutex::new(None)),
             id,
             sender,
             transport,
@@ -524,7 +506,7 @@ impl PendingSessionResponder {
         }
     }
 
-    pub fn remote_addr(&self) -> SocketAddr {
+    pub(crate) fn remote_addr(&self) -> SocketAddr {
         self.remote_addr
     }
 
@@ -621,7 +603,7 @@ impl PendingSessionResponder {
         Ok((packet_kind, message))
     }
 
-    pub async fn handle_incoming(
+    pub(crate) async fn handle_incoming(
         mut self,
         src: SocketAddr,
         packet: &SessionPacket,
@@ -642,12 +624,6 @@ impl PendingSessionResponder {
         let message_kind = message.kind();
         match message {
             Message::Keepalive => {
-                {
-                    let mut guard = self.waker.lock().unwrap();
-                    if let Some(waker) = guard.take() {
-                        waker.wake_by_ref();
-                    }
-                }
                 self.log_ready(src, packet_len, packet_kind, message_kind);
                 IncomingOutcome::Ready(ReadyResponder { pending: self, src })
             }
@@ -659,18 +635,18 @@ impl PendingSessionResponder {
         }
     }
 
-    pub fn abort(&mut self) {
+    pub(crate) fn abort(&mut self) {
         self.handle.abort();
     }
 }
 
-pub struct ReadyResponder {
+pub(crate) struct ReadyResponder {
     pending: PendingSessionResponder,
     src: SocketAddr,
 }
 
 impl ReadyResponder {
-    pub async fn into_session(self) -> anyhow::Result<Session> {
+    pub(crate) async fn into_session(self) -> anyhow::Result<Session> {
         let PendingSessionResponder {
             handle,
             id,
@@ -694,9 +670,9 @@ impl ReadyResponder {
     }
 }
 
-pub struct Session {
+pub(crate) struct Session {
     id: SessionId,
-    pub remote_addr: SocketAddr,
+    pub(crate) remote_addr: SocketAddr,
     sender: UnboundedSender<Outgoing>,
     messages_sender: Sender<Vec<u8>>,
     messages_receiver: Receiver<Vec<u8>>,
@@ -809,7 +785,7 @@ impl Session {
             transport,
         })
     }
-    pub async fn handle_incoming(
+    pub(crate) async fn handle_incoming(
         &mut self,
         src: SocketAddr,
         packet: SessionPacket,
@@ -851,7 +827,7 @@ impl Session {
         }
         Ok(())
     }
-    pub async fn send(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+    pub(crate) async fn send(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
         if self.is_dead() {
             return Err(anyhow::anyhow!("Can't send because am dead"));
         }
@@ -871,7 +847,7 @@ impl Session {
         })?;
         Ok(())
     }
-    pub fn recv(&mut self) -> Option<Receiving> {
+    pub(crate) fn recv(&mut self) -> Option<Receiving> {
         if self.is_dead() {
             return None;
         }
@@ -881,10 +857,10 @@ impl Session {
             self.dead.clone(),
         ))
     }
-    pub fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
     }
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.dead.store(true, Ordering::Release);
     }
 }
@@ -895,7 +871,7 @@ impl Drop for Session {
     }
 }
 
-pub struct Receiving {
+pub(crate) struct Receiving {
     wakers: Arc<Mutex<BTreeMap<Uuid, Waker>>>,
     receiver: Receiver<Vec<u8>>,
     dead: Arc<AtomicBool>,
@@ -903,7 +879,7 @@ pub struct Receiving {
 }
 
 impl Receiving {
-    pub fn new(
+    pub(crate) fn new(
         wakers: Arc<Mutex<BTreeMap<Uuid, Waker>>>,
         receiver: Receiver<Vec<u8>>,
         dead: Arc<AtomicBool>,
