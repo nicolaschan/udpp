@@ -16,12 +16,28 @@ use uuid::Uuid;
 use crate::{
     handler::Handler,
     session::{
-        IncomingOutcome, Message, Outgoing, PendingSessionInitiator, PendingSessionPoker,
-        PendingSessionResponder, RawMessage, SessionId, SessionPacket, SessionResult,
+        HandshakeTransition, Message, Outgoing, PendingSessionInitiator, PendingSessionPoker,
+        PendingSessionResponder, RawMessage, SessionId, SessionPacket,
     },
-    snow_types::{LossyTransportState, SnowInitiator, SnowKeypair, SnowResponder},
+    snow_types::{
+        LossyTransportState, ReceiveResponseResult, SnowInitiator, SnowKeypair, SnowResponder,
+        SnowResponse,
+    },
     veq::{ConnectionInfo, VeqSessionAlias, VeqSocket},
 };
+
+fn expect_initiator_advance(result: ReceiveResponseResult) -> LossyTransportState {
+    match result {
+        ReceiveResponseResult::Ok(transport) => transport,
+        ReceiveResponseResult::Err(_) => panic!("initiator rejected valid response"),
+    }
+}
+
+fn expect_responder_advance(
+    result: (LossyTransportState, SnowResponse),
+) -> (LossyTransportState, SnowResponse) {
+    result
+}
 
 async fn get_conns() -> (VeqSessionAlias, VeqSessionAlias) {
     let mut socket1 = VeqSocket::dualstack("0.0.0.0:0", "[::]:0").await.unwrap();
@@ -202,7 +218,7 @@ async fn advance_and_yield(duration: Duration) {
     }
 }
 
-async fn pending_poker(
+fn pending_poker(
     id: SessionId,
     kp_i: &SnowKeypair,
     kp_r: &SnowKeypair,
@@ -210,10 +226,10 @@ async fn pending_poker(
     tx: tokio::sync::mpsc::UnboundedSender<Outgoing>,
 ) -> PendingSessionPoker {
     let responder = SnowResponder::new(kp_r, &kp_i.public()).unwrap();
-    PendingSessionPoker::new(tx, id, conn_info(kp_i, addr_i), responder).await
+    PendingSessionPoker::new(tx, id, conn_info(kp_i, addr_i), responder)
 }
 
-async fn pending_initiator(
+fn pending_initiator(
     id: SessionId,
     kp_i: &SnowKeypair,
     kp_r: &SnowKeypair,
@@ -221,10 +237,10 @@ async fn pending_initiator(
     tx: tokio::sync::mpsc::UnboundedSender<Outgoing>,
 ) -> PendingSessionInitiator {
     let initiator = SnowInitiator::new(kp_i, &kp_r.public()).unwrap();
-    PendingSessionInitiator::new(tx, id, conn_info(kp_r, addr_r), initiator).await
+    PendingSessionInitiator::new(tx, id, conn_info(kp_r, addr_r), initiator)
 }
 
-async fn pending_responder(
+fn pending_responder(
     id: SessionId,
     kp_i: &SnowKeypair,
     kp_r: &SnowKeypair,
@@ -234,25 +250,19 @@ async fn pending_responder(
     let initiator = SnowInitiator::new(kp_i, &kp_r.public()).unwrap();
     let responder = SnowResponder::new(kp_r, &kp_i.public()).unwrap();
     let initiation = initiator.initiation();
-    let (responder_transport, response) = responder.response(initiation).unwrap();
-    let initiator_transport = initiator
-        .receive_response(response.clone())
-        .unwrap()
-        .unwrap();
+    let (responder_transport, response) =
+        expect_responder_advance(responder.response(initiation).unwrap());
+    let initiator_transport =
+        expect_initiator_advance(initiator.receive_response(response.clone()).unwrap());
     let pending =
-        PendingSessionResponder::new(tx, id, addr_i, responder_transport, response, kp_i.public())
-            .await;
+        PendingSessionResponder::new(tx, id, addr_i, responder_transport, response, kp_i.public());
     (pending, initiator_transport)
 }
 
-async fn encrypted_keepalive(id: SessionId, transport: &mut LossyTransportState) -> SessionPacket {
+fn encrypted_keepalive(id: SessionId, transport: &mut LossyTransportState) -> SessionPacket {
     let payload = bincode::serialize(&Message::Keepalive).unwrap();
-    let mut encrypted = [0u8; 65535];
-    let len = transport
-        .write_message(&payload, &mut encrypted)
-        .await
-        .unwrap();
-    packet(id, RawMessage::Encrypted(encrypted[..len].to_vec()))
+    let encrypted = transport.write_message(&payload).unwrap();
+    packet(id, RawMessage::Encrypted(encrypted))
 }
 
 fn drain_has_kind(rx: &mut UnboundedReceiver<Outgoing>, kind: fn(&RawMessage) -> bool) -> bool {
@@ -288,7 +298,7 @@ async fn successful_transition_aborts_old_retry_task() {
     // Poker -> Responder: old task must stop sending HandshakePoke.
     {
         let (tx, mut rx) = unbounded_channel();
-        let poker = pending_poker(id, &kp_i, &kp_r, addr_i, tx).await;
+        let poker = pending_poker(id, &kp_i, &kp_r, addr_i, tx);
         let first = recv_outgoing(&mut rx).await;
         assert!(is_poke(
             &bincode::deserialize::<RawMessage>(&first.packet.data).unwrap()
@@ -298,11 +308,10 @@ async fn successful_transition_aborts_old_retry_task() {
             .unwrap()
             .initiation();
         let incoming = packet(id, RawMessage::HandshakeInitiation(initiation));
-        let ready = match poker.handle_incoming(addr_i, &incoming).await {
-            IncomingOutcome::Ready(ready) => ready,
-            IncomingOutcome::Rejected(_) => panic!("valid initiation was rejected"),
+        let responder = match poker.handle_incoming(addr_i, &incoming).unwrap() {
+            HandshakeTransition::Advance(responder) => responder,
+            HandshakeTransition::Reject(_) => panic!("valid initiation was rejected"),
         };
-        let responder = ready.into_responder().await.unwrap();
 
         advance_and_yield(Duration::from_secs(1)).await;
         assert!(
@@ -315,22 +324,18 @@ async fn successful_transition_aborts_old_retry_task() {
     // Initiator -> Session: old task must stop sending HandshakeInitiation.
     {
         let (tx, mut rx) = unbounded_channel();
-        let initiator = pending_initiator(id, &kp_i, &kp_r, addr_r, tx).await;
+        let initiator = pending_initiator(id, &kp_i, &kp_r, addr_r, tx);
         let first = recv_outgoing(&mut rx).await;
         let initiation = match bincode::deserialize::<RawMessage>(&first.packet.data).unwrap() {
             RawMessage::HandshakeInitiation(initiation) => initiation,
             _ => panic!("expected HandshakeInitiation"),
         };
         let responder = SnowResponder::new(&kp_r, &kp_i.public()).unwrap();
-        let (_, response) = responder.response(initiation).unwrap();
+        let (_, response) = expect_responder_advance(responder.response(initiation).unwrap());
         let incoming = packet(id, RawMessage::HandshakeResponse(response));
-        let ready = match initiator.handle_incoming(addr_r, &incoming).await {
-            IncomingOutcome::Ready(ready) => ready,
-            IncomingOutcome::Rejected(_) => panic!("valid response was rejected"),
-        };
-        match ready.into_session().await.unwrap() {
-            SessionResult::Ok(_session) => {}
-            SessionResult::Err(_) => panic!("valid response did not create a session"),
+        match initiator.handle_incoming(addr_r, &incoming).unwrap() {
+            HandshakeTransition::Advance(_session) => {}
+            HandshakeTransition::Reject(_) => panic!("valid response was rejected"),
         }
 
         advance_and_yield(Duration::from_secs(1)).await;
@@ -343,17 +348,16 @@ async fn successful_transition_aborts_old_retry_task() {
     // Responder -> Session: old task must stop sending HandshakeResponse.
     {
         let (tx, mut rx) = unbounded_channel();
-        let (responder, mut transport) = pending_responder(id, &kp_i, &kp_r, addr_i, tx).await;
+        let (responder, mut transport) = pending_responder(id, &kp_i, &kp_r, addr_i, tx);
         let first = recv_outgoing(&mut rx).await;
         assert!(is_response(
             &bincode::deserialize::<RawMessage>(&first.packet.data).unwrap()
         ));
-        let incoming = encrypted_keepalive(id, &mut transport).await;
-        let ready = match responder.handle_incoming(addr_i, &incoming).await {
-            IncomingOutcome::Ready(ready) => ready,
-            IncomingOutcome::Rejected(_) => panic!("valid keepalive was rejected"),
-        };
-        let _session = ready.into_session().await.unwrap();
+        let incoming = encrypted_keepalive(id, &mut transport);
+        match responder.handle_incoming(addr_i, &incoming).unwrap() {
+            HandshakeTransition::Advance(_session) => {}
+            HandshakeTransition::Reject(_) => panic!("valid keepalive was rejected"),
+        }
 
         advance_and_yield(Duration::from_secs(1)).await;
         assert!(
@@ -372,7 +376,7 @@ async fn dropping_pending_state_aborts_retry_task() {
     let addr_r = addr(55302);
 
     let (tx, mut rx) = unbounded_channel();
-    let poker = pending_poker(id, &kp_i, &kp_r, addr_i, tx).await;
+    let poker = pending_poker(id, &kp_i, &kp_r, addr_i, tx);
     let _ = recv_outgoing(&mut rx).await;
     drop(poker);
     assert!(
@@ -384,7 +388,7 @@ async fn dropping_pending_state_aborts_retry_task() {
     );
 
     let (tx, mut rx) = unbounded_channel();
-    let initiator = pending_initiator(id, &kp_i, &kp_r, addr_r, tx).await;
+    let initiator = pending_initiator(id, &kp_i, &kp_r, addr_r, tx);
     let _ = recv_outgoing(&mut rx).await;
     drop(initiator);
     assert!(
@@ -396,7 +400,7 @@ async fn dropping_pending_state_aborts_retry_task() {
     );
 
     let (tx, mut rx) = unbounded_channel();
-    let (responder, _) = pending_responder(id, &kp_i, &kp_r, addr_i, tx).await;
+    let (responder, _) = pending_responder(id, &kp_i, &kp_r, addr_i, tx);
     let _ = recv_outgoing(&mut rx).await;
     drop(responder);
     assert!(
@@ -416,25 +420,21 @@ async fn recoverable_bad_response_keeps_initiator_retry_alive() {
     let addr_r = addr(55401);
 
     let (tx, mut rx) = unbounded_channel();
-    let initiator = pending_initiator(id, &kp_i, &kp_r, addr_r, tx).await;
+    let initiator = pending_initiator(id, &kp_i, &kp_r, addr_r, tx);
     let first = recv_outgoing(&mut rx).await;
     let initiation = match bincode::deserialize::<RawMessage>(&first.packet.data).unwrap() {
         RawMessage::HandshakeInitiation(initiation) => initiation,
         _ => panic!("expected HandshakeInitiation"),
     };
     let responder = SnowResponder::new(&kp_r, &kp_i.public()).unwrap();
-    let (_, response) = responder.response(initiation).unwrap();
+    let (_, response) = expect_responder_advance(responder.response(initiation).unwrap());
     let mut raw = bincode::serialize(&RawMessage::HandshakeResponse(response)).unwrap();
     *raw.last_mut().unwrap() ^= 0xff;
     let bad_response = SessionPacket::new(id, raw);
 
-    let ready = match initiator.handle_incoming(addr_r, &bad_response).await {
-        IncomingOutcome::Ready(ready) => ready,
-        IncomingOutcome::Rejected(_) => panic!("parsed response should reach validation"),
-    };
-    let initiator = match ready.into_session().await.unwrap() {
-        SessionResult::Err(initiator) => initiator,
-        SessionResult::Ok(_) => panic!("corrupted response created a session"),
+    let initiator = match initiator.handle_incoming(addr_r, &bad_response).unwrap() {
+        HandshakeTransition::Reject(initiator) => initiator,
+        HandshakeTransition::Advance(_) => panic!("corrupted response created a session"),
     };
     advance_and_yield(Duration::from_secs(1)).await;
     assert!(
@@ -442,36 +442,6 @@ async fn recoverable_bad_response_keeps_initiator_retry_alive() {
         "initiator did not retry after a recoverable response failure"
     );
     drop(initiator);
-}
-
-#[tokio::test(start_paused = true)]
-async fn invalid_initiation_keeps_poker_alive() {
-    let kp_i = SnowKeypair::new().unwrap();
-    let kp_r = SnowKeypair::new().unwrap();
-    let id = Uuid::new_v4();
-    let addr_i = addr(55501);
-
-    let (mut handler, mut out) = Handler::new(kp_r.clone());
-    let _ready = handler.respond(id, conn_info(&kp_i, addr_i)).await.unwrap();
-    let first = recv_outgoing(&mut out).await;
-    assert!(is_poke(
-        &bincode::deserialize::<RawMessage>(&first.packet.data).unwrap()
-    ));
-
-    let initiation = SnowInitiator::new(&kp_i, &kp_r.public())
-        .unwrap()
-        .initiation();
-    let mut raw = bincode::serialize(&RawMessage::HandshakeInitiation(initiation)).unwrap();
-    *raw.last_mut().unwrap() ^= 0xff;
-    let incoming = SessionPacket::new(id, raw);
-    let serialized = bincode::serialize(&incoming).unwrap();
-    handler.handle_incoming(addr_i, serialized).await.unwrap();
-
-    advance_and_yield(Duration::from_secs(1)).await;
-    assert!(
-        drain_has_kind(&mut out, is_poke),
-        "invalid initiation caused pending poker to be dropped"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -500,7 +470,7 @@ async fn initiator_recovers_from_rejected_packets_and_bad_response() {
 
     // Corrupted handshake response: must fail validation and leave pending state alive.
     let responder = SnowResponder::new(&kp_r, &kp_i.public()).unwrap();
-    let (_, response) = responder.response(initiation).unwrap();
+    let (_, response) = expect_responder_advance(responder.response(initiation).unwrap());
     let mut bad_raw = bincode::serialize(&RawMessage::HandshakeResponse(response.clone())).unwrap();
     *bad_raw.last_mut().unwrap() ^= 0xff;
     let bad_packet = SessionPacket::new(id, bad_raw);
@@ -532,4 +502,34 @@ async fn initiator_recovers_from_rejected_packets_and_bad_response() {
         .send(id, b"after-recovery".to_vec())
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_initiation_keeps_poker_alive() {
+    let kp_i = SnowKeypair::new().unwrap();
+    let kp_r = SnowKeypair::new().unwrap();
+    let id = Uuid::new_v4();
+    let addr_i = addr(55501);
+
+    let (mut handler, mut out) = Handler::new(kp_r.clone());
+    let _ready = handler.respond(id, conn_info(&kp_i, addr_i)).await.unwrap();
+    let first = recv_outgoing(&mut out).await;
+    assert!(is_poke(
+        &bincode::deserialize::<RawMessage>(&first.packet.data).unwrap()
+    ));
+
+    let initiation = SnowInitiator::new(&kp_i, &kp_r.public())
+        .unwrap()
+        .initiation();
+    let mut raw = bincode::serialize(&RawMessage::HandshakeInitiation(initiation)).unwrap();
+    *raw.last_mut().unwrap() ^= 0xff;
+    let incoming = SessionPacket::new(id, raw);
+    let serialized = bincode::serialize(&incoming).unwrap();
+    handler.handle_incoming(addr_i, serialized).await.unwrap();
+
+    advance_and_yield(Duration::from_secs(1)).await;
+    assert!(
+        drain_has_kind(&mut out, is_poke),
+        "invalid initiation caused pending poker to be dropped"
+    );
 }
