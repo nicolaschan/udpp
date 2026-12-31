@@ -15,7 +15,8 @@ use crossbeam::channel::{unbounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
-use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle, time};
+use tokio::{sync::mpsc::UnboundedSender, time};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 use crate::{
@@ -91,7 +92,7 @@ pub(crate) type InitiatorIncomingOutcome = IncomingOutcome<ReadyInitiator, Pendi
 pub(crate) type ResponderIncomingOutcome = IncomingOutcome<ReadyResponder, PendingSessionResponder>;
 
 pub(crate) struct PendingSessionPoker {
-    handle: JoinHandle<()>,
+    handle: AbortOnDropHandle<()>,
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     responder: SnowResponder,
@@ -123,7 +124,7 @@ impl PendingSessionPoker {
             targets
         );
         let sender_clone = sender.clone();
-        let handle = tokio::spawn(async move {
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(1000));
             let serialized_message = bincode::serialize(&RawMessage::HandshakePoke)
                 .expect("Failed to serialize handshake poke");
@@ -139,7 +140,7 @@ impl PendingSessionPoker {
                     };
                 });
             }
-        });
+        }));
         PendingSessionPoker {
             handle,
             id,
@@ -216,10 +217,6 @@ impl PendingSessionPoker {
             }
         }
     }
-
-    pub(crate) fn abort(&mut self) {
-        self.handle.abort();
-    }
 }
 
 struct IncomingRejection {
@@ -237,14 +234,13 @@ pub(crate) struct ReadyPoker {
 impl ReadyPoker {
     pub(crate) async fn into_responder(self) -> anyhow::Result<PendingSessionResponder> {
         let PendingSessionPoker {
-            handle,
+            handle: _handle,
             sender,
             id,
             responder,
             remote_public_key,
             ..
         } = self.pending;
-        handle.abort();
         let (transport, response) = responder.response(self.initiation)?;
         Ok(PendingSessionResponder::new(
             sender,
@@ -259,7 +255,7 @@ impl ReadyPoker {
 }
 
 pub(crate) struct PendingSessionInitiator {
-    handle: JoinHandle<()>,
+    handle: AbortOnDropHandle<()>,
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
     initiator: SnowInitiator,
@@ -284,7 +280,7 @@ impl PendingSessionInitiator {
         let ipv6_targets = addresses.iter().filter(|addr| addr.is_ipv6()).count();
         let sender_clone = sender.clone();
         let initiation = initiator.initiation();
-        let handle = tokio::spawn(async move {
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(1000));
             let serialized_message =
                 bincode::serialize(&RawMessage::HandshakeInitiation(initiation))
@@ -315,7 +311,7 @@ impl PendingSessionInitiator {
                     };
                 });
             }
-        });
+        }));
         PendingSessionInitiator {
             handle,
             id,
@@ -391,10 +387,6 @@ impl PendingSessionInitiator {
             }
         }
     }
-
-    pub(crate) fn abort(&mut self) {
-        self.handle.abort();
-    }
 }
 
 pub(crate) struct ReadyInitiator {
@@ -415,7 +407,6 @@ impl ReadyInitiator {
             started_at,
             ..
         } = self.pending;
-        handle.abort();
         let elapsed = started_at.elapsed();
         match initiator.receive_response(self.response)? {
             ReceiveResponseResult::Ok(transport) => {
@@ -444,7 +435,7 @@ impl ReadyInitiator {
 }
 
 pub(crate) struct PendingSessionResponder {
-    handle: JoinHandle<()>,
+    handle: AbortOnDropHandle<()>,
     remote_addr: SocketAddr,
     id: SessionId,
     sender: UnboundedSender<Outgoing>,
@@ -472,7 +463,7 @@ impl PendingSessionResponder {
             serialized_message.len(),
             remote_public_key.clone().base64()
         );
-        let handle = tokio::spawn(async move {
+        let handle = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut interval = time::interval(Duration::from_millis(1000));
             loop {
                 interval.tick().await;
@@ -494,7 +485,7 @@ impl PendingSessionResponder {
                     );
                 };
             }
-        });
+        }));
         PendingSessionResponder {
             handle,
             remote_addr,
@@ -634,10 +625,6 @@ impl PendingSessionResponder {
             }
         }
     }
-
-    pub(crate) fn abort(&mut self) {
-        self.handle.abort();
-    }
 }
 
 pub(crate) struct ReadyResponder {
@@ -648,7 +635,7 @@ pub(crate) struct ReadyResponder {
 impl ReadyResponder {
     pub(crate) async fn into_session(self) -> anyhow::Result<Session> {
         let PendingSessionResponder {
-            handle,
+            handle: _handle,
             id,
             remote_addr,
             sender,
@@ -657,7 +644,6 @@ impl ReadyResponder {
             ..
         } = self.pending;
         let elapsed = started_at.elapsed();
-        handle.abort();
         let session = Session::new(id, remote_addr, sender, transport)?;
         log::debug!(
             "PendingSessionResponder -> Session session={} src={} remote_addr={} elapsed_ms={}",

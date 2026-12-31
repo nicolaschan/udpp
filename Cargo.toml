@@ -29,5 +29,6 @@ snow = { version = "0.10.0", features = ["hfs", "pqclean_kyber1024", "xchachapol
 stunclient = "0.4.0"
 thiserror = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"]}
+tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 uuid = { version = "1.7", features = ["serde", "v4"] }
 zstd = { version = "0.13" }
