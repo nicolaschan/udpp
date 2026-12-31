@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use crate::{
     snow_types::{
-        LossyTransportState, ReceiveResponseResult, SnowInitiation, SnowInitiator, SnowPublicKey,
-        SnowResponder, SnowResponse,
+        LossyTransportState, RejectedInitiation, RejectedResponse, ResponderAdvance,
+        SnowInitiation, SnowInitiator, SnowPublicKey, SnowResponder, SnowResponse, SnowTransition,
     },
     veq::{ConnectionInfo, VeqError},
 };
@@ -229,30 +229,55 @@ impl PendingSessionPoker {
             }
         };
         let PendingSessionPoker {
-            handle: _handle,
+            handle,
             sender,
             id,
             responder,
             remote_public_key,
             started_at,
         } = self;
-        log_ready(
-            "PendingSessionPoker",
-            id,
-            started_at,
-            src,
-            packet_len,
-            packet_kind,
-        );
-        let (transport, response) = responder.response(initiation)?;
-        Ok(HandshakeTransition::Advance(PendingSessionResponder::new(
-            sender,
-            id,
-            src,
-            transport,
-            response,
-            remote_public_key,
-        )))
+        match responder.response(initiation)? {
+            SnowTransition::Advance(ResponderAdvance {
+                transport,
+                response,
+            }) => {
+                log_ready(
+                    "PendingSessionPoker",
+                    id,
+                    started_at,
+                    src,
+                    packet_len,
+                    packet_kind,
+                );
+                Ok(HandshakeTransition::Advance(PendingSessionResponder::new(
+                    sender,
+                    id,
+                    src,
+                    transport,
+                    response,
+                    remote_public_key,
+                )))
+            }
+            SnowTransition::Reject(RejectedInitiation { responder, error }) => {
+                log_rejected(
+                    "PendingSessionPoker",
+                    id,
+                    started_at,
+                    src,
+                    packet_len,
+                    packet_kind,
+                    &error,
+                );
+                Ok(HandshakeTransition::Reject(PendingSessionPoker {
+                    handle,
+                    id,
+                    sender,
+                    responder,
+                    remote_public_key,
+                    started_at,
+                }))
+            }
+        }
     }
 }
 
@@ -369,35 +394,45 @@ impl PendingSessionInitiator {
             initiator,
             started_at,
         } = self;
-        log_ready(
-            "PendingSessionInitiator",
-            id,
-            started_at,
-            src,
-            packet_len,
-            packet_kind,
-        );
-        let elapsed = started_at.elapsed();
-        let transport = match initiator.receive_response(response)? {
-            ReceiveResponseResult::Ok(transport) => transport,
-            ReceiveResponseResult::Err(initiator) => {
-                return Ok(HandshakeTransition::Reject(PendingSessionInitiator {
+        match initiator.receive_response(response)? {
+            SnowTransition::Advance(transport) => {
+                log_ready(
+                    "PendingSessionInitiator",
+                    id,
+                    started_at,
+                    src,
+                    packet_len,
+                    packet_kind,
+                );
+                let elapsed = started_at.elapsed();
+                log::debug!(
+                    "PendingSessionInitiator -> Session session={} remote_addr={} elapsed_ms={}",
+                    id,
+                    src,
+                    elapsed.as_millis()
+                );
+                let session = Session::new(id, src, sender, transport)?;
+                Ok(HandshakeTransition::Advance(session))
+            }
+            SnowTransition::Reject(RejectedResponse { initiator, error }) => {
+                log_rejected(
+                    "PendingSessionInitiator",
+                    id,
+                    started_at,
+                    src,
+                    packet_len,
+                    packet_kind,
+                    &error,
+                );
+                Ok(HandshakeTransition::Reject(PendingSessionInitiator {
                     handle,
                     id,
                     sender,
-                    initiator: *initiator,
+                    initiator,
                     started_at,
-                }));
+                }))
             }
-        };
-        log::debug!(
-            "PendingSessionInitiator -> Session session={} remote_addr={} elapsed_ms={}",
-            id,
-            src,
-            elapsed.as_millis()
-        );
-        let session = Session::new(id, src, sender, transport)?;
-        Ok(HandshakeTransition::Advance(session))
+        }
     }
 }
 
@@ -876,7 +911,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{session_channel::SessionChannel, Message, Outgoing, RawMessage};
-    use crate::snow_types::{ReceiveResponseResult, SnowInitiator, SnowKeypair, SnowResponder};
+    use crate::snow_types::{SnowInitiator, SnowKeypair, SnowResponder, SnowTransition};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_session_channel_sends_preserve_nonce_and_enqueue_order() {
@@ -885,10 +920,13 @@ mod tests {
         let initiator = SnowInitiator::new(&kp_i, &kp_r.public()).unwrap();
         let responder = SnowResponder::new(&kp_r, &kp_i.public()).unwrap();
         let initiation = initiator.initiation();
-        let (sender_transport, response) = responder.response(initiation).unwrap();
+        let (sender_transport, response) = match responder.response(initiation).unwrap() {
+            SnowTransition::Advance(advance) => (advance.transport, advance.response),
+            SnowTransition::Reject(_) => panic!("responder rejected valid initiation"),
+        };
         let mut receiver_transport = match initiator.receive_response(response).unwrap() {
-            ReceiveResponseResult::Ok(transport) => transport,
-            ReceiveResponseResult::Err(_) => panic!("initiator rejected valid response"),
+            SnowTransition::Advance(transport) => transport,
+            SnowTransition::Reject(_) => panic!("initiator rejected valid response"),
         };
 
         let id = Uuid::new_v4();
