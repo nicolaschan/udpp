@@ -24,7 +24,7 @@ use crate::{
     veq::ConnectionInfo,
 };
 
-pub type OneTimeId = SessionId;
+pub(crate) type OneTimeId = SessionId;
 
 type PendingSessionPokerWakers = (
     PendingSessionPoker,
@@ -46,7 +46,7 @@ type PendingSessionResponderWakers = (
 );
 
 #[derive(Clone)]
-pub struct Handler {
+pub(crate) struct Handler {
     outgoing_sender: UnboundedSender<Outgoing>,
     pending_sessions_poker: Arc<Mutex<HashMap<SessionId, PendingSessionPokerWakers>>>,
     pending_sessions_initiator: Arc<Mutex<HashMap<SessionId, PendingSessionInitiatorWakers>>>,
@@ -59,7 +59,7 @@ type PacketSender = UnboundedSender<Outgoing>;
 type PacketReceiver = UnboundedReceiver<Outgoing>;
 
 impl Handler {
-    pub fn new(keypair: SnowKeypair) -> (Handler, UnboundedReceiver<Outgoing>) {
+    pub(crate) fn new(keypair: SnowKeypair) -> (Handler, UnboundedReceiver<Outgoing>) {
         let (outgoing_sender, outgoing_receiver): (PacketSender, PacketReceiver) =
             unbounded_channel();
         (
@@ -74,7 +74,7 @@ impl Handler {
             outgoing_receiver,
         )
     }
-    pub async fn handle_incoming(
+    pub(crate) async fn handle_incoming(
         &mut self,
         src: SocketAddr,
         data: Vec<u8>,
@@ -213,9 +213,6 @@ impl Handler {
             established_sessions.insert(id, (one_time_id, session));
         }
         sender.send(())?;
-        // if let Err(e) = sender.send(()) {
-        //     log::warn!("Failed to send session ready notification: {}", e);
-        // }
         let waker_guard = wakers.lock().unwrap();
         waker_guard
             .clone()
@@ -224,22 +221,15 @@ impl Handler {
         Ok(())
     }
 
-    pub async fn send(&self, id: SessionId, data: Vec<u8>) -> anyhow::Result<()> {
+    pub(crate) async fn send(&self, id: SessionId, data: Vec<u8>) -> anyhow::Result<()> {
         let mut established_sessions = self.established_sessions.lock().await;
         let &mut (_, ref mut session) = established_sessions.get_mut(&id).ok_or(
             anyhow::anyhow!("SessionId {id} is not in established sessions"),
         )?;
         session.send(data).await
-        // if let Some(&mut (_, ref mut session)) = established_sessions.get_mut(&id) {
-        //     if !session.send(data).await {
-        //         return Err(VeqError::Disconnected);
-        //     }
-        //     return Ok(());
-        // }
-        // Err(VeqError::Disconnected)
     }
 
-    pub async fn recv_from(&self, id: SessionId) -> Option<Receiving> {
+    pub(crate) async fn recv_from(&self, id: SessionId) -> Option<Receiving> {
         let mut established_sessions = self.established_sessions.lock().await;
         let &mut (_, ref mut session) = established_sessions.get_mut(&id)?;
         if session.is_dead() {
@@ -248,26 +238,16 @@ impl Handler {
         } else {
             session.recv()
         }
-        // match established_sessions.get_mut(&id) {
-        //     Some(&mut(_, ref mut session)) => {
-        //         if session.is_dead() {
-        //             established_sessions.remove(&id);
-        //             return None;
-        //         }
-        //         session.recv()
-        //     }
-        //     None => None,
-        // }
     }
 
-    pub async fn remote_addr(&self, id: SessionId) -> Option<SocketAddr> {
+    pub(crate) async fn remote_addr(&self, id: SessionId) -> Option<SocketAddr> {
         let established_sessions = self.established_sessions.lock().await;
         established_sessions
             .get(&id)
             .map(|(_, ref session)| session.remote_addr)
     }
 
-    pub async fn initiate(
+    pub(crate) async fn initiate(
         &mut self,
         id: SessionId,
         info: ConnectionInfo,
@@ -291,7 +271,7 @@ impl Handler {
         ))
     }
 
-    pub async fn respond(
+    pub(crate) async fn respond(
         &mut self,
         id: SessionId,
         info: ConnectionInfo,
@@ -315,7 +295,7 @@ impl Handler {
         ))
     }
 
-    pub fn close_session(&self, id: SessionId, one_time_id: OneTimeId) {
+    pub(crate) fn close_session(&self, id: SessionId, one_time_id: OneTimeId) {
         let handler = self.clone();
         tokio::task::spawn(async move {
             handler.remove_session(id, Some(one_time_id)).await;
@@ -425,7 +405,7 @@ impl Handler {
     }
 }
 
-pub struct SessionReady {
+pub(crate) struct SessionReady {
     id: SessionId,
     one_time_id: OneTimeId,
     wakers: Arc<std::sync::Mutex<Vec<Waker>>>,
@@ -436,7 +416,7 @@ pub struct SessionReady {
 }
 
 impl SessionReady {
-    pub fn new(
+    pub(crate) fn new(
         id: SessionId,
         one_time_id: OneTimeId,
         wakers: Arc<std::sync::Mutex<Vec<Waker>>>,
