@@ -178,11 +178,9 @@ impl VeqSocket {
             ipv6_targets,
             candidate_addresses
         );
-        let (id, one_time_id) = {
-            match is_initiator {
-                true => self.handler.initiate(id, info).await?,
-                false => self.handler.respond(id, info).await?,
-            }
+        let (id, one_time_id) = match is_initiator {
+            true => self.handler.initiate(id, info)?,
+            false => self.handler.respond(id, info)?,
         }
         .await;
         let remote_addr = self

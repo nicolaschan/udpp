@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex,
     },
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -15,7 +15,10 @@ use crossbeam::channel::{unbounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
-use tokio::{sync::mpsc::UnboundedSender, time};
+use tokio::{
+    sync::mpsc::UnboundedSender,
+    time::{self, Instant},
+};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
@@ -28,6 +31,8 @@ use crate::{
 };
 
 pub(crate) type SessionId = Uuid;
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct SessionPacket {
@@ -164,7 +169,7 @@ impl PendingSessionPoker {
         );
         let sender_clone = sender.clone();
         let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_millis(1000));
+            let mut interval = time::interval(RETRY_INTERVAL);
             let serialized_message = bincode::serialize(&RawMessage::HandshakePoke)
                 .expect("Failed to serialize handshake poke");
             loop {
@@ -309,7 +314,7 @@ impl PendingSessionInitiator {
         let sender_clone = sender.clone();
         let initiation = initiator.initiation();
         let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_millis(1000));
+            let mut interval = time::interval(RETRY_INTERVAL);
             let serialized_message =
                 bincode::serialize(&RawMessage::HandshakeInitiation(initiation))
                     .expect("Failed to serialize handshake initiation");
@@ -466,7 +471,7 @@ impl PendingSessionResponder {
             remote_public_key.clone().base64()
         );
         let handle = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut interval = time::interval(Duration::from_millis(1000));
+            let mut interval = time::interval(RETRY_INTERVAL);
             loop {
                 interval.tick().await;
                 log::debug!(
@@ -497,10 +502,6 @@ impl PendingSessionResponder {
             started_at: Instant::now(),
             rejected_packets: 0,
         }
-    }
-
-    pub(crate) fn remote_addr(&self) -> SocketAddr {
-        self.remote_addr
     }
 
     fn log_ready(

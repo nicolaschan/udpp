@@ -455,10 +455,7 @@ async fn initiator_recovers_from_rejected_packets_and_bad_response() {
     let addr_r = addr(55602);
 
     let (mut handler_i, mut out_i) = Handler::new(kp_i.clone());
-    let ready = handler_i
-        .initiate(id, conn_info(&kp_r, addr_r))
-        .await
-        .unwrap();
+    let ready = handler_i.initiate(id, conn_info(&kp_r, addr_r)).unwrap();
     tokio::pin!(ready);
 
     let first = recv_outgoing(&mut out_i).await;
@@ -515,7 +512,7 @@ async fn invalid_initiation_keeps_poker_alive() {
     let addr_i = addr(55501);
 
     let (mut handler, mut out) = Handler::new(kp_r.clone());
-    let _ready = handler.respond(id, conn_info(&kp_i, addr_i)).await.unwrap();
+    let _ready = handler.respond(id, conn_info(&kp_i, addr_i)).unwrap();
     let first = recv_outgoing(&mut out).await;
     assert!(is_poke(
         &bincode::deserialize::<RawMessage>(&first.packet.data).unwrap()

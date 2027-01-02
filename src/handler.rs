@@ -1,57 +1,296 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    net::SocketAddr,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, Waker},
-};
+use std::{collections::HashMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use log::debug;
 use tokio::sync::{
-    broadcast::{self, Receiver},
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-    Mutex,
+    oneshot, Mutex,
 };
 use uuid::Uuid;
 
 use crate::{
     session::{
         HandshakeTransition, Outgoing, PendingSessionInitiator, PendingSessionPoker,
-        PendingSessionResponder, Receiving, Session, SessionId, SessionPacket,
+        PendingSessionResponder, RawMessage, Receiving, Session, SessionId, SessionPacket,
     },
-    snow_types::{SnowInitiator, SnowKeypair, SnowResponder},
+    snow_types::{SnowInitiation, SnowInitiator, SnowKeypair, SnowResponder, SnowTransition},
     veq::ConnectionInfo,
 };
 
 pub(crate) type OneTimeId = SessionId;
 
-type PendingSessionPokerWakers = (
-    PendingSessionPoker,
-    OneTimeId,
-    broadcast::Sender<()>,
-    Arc<std::sync::Mutex<Vec<Waker>>>,
-);
-type PendingSessionInitiatorWakers = (
-    PendingSessionInitiator,
-    OneTimeId,
-    broadcast::Sender<()>,
-    Arc<std::sync::Mutex<Vec<Waker>>>,
-);
-type PendingSessionResponderWakers = (
-    PendingSessionResponder,
-    OneTimeId,
-    broadcast::Sender<()>,
-    Arc<std::sync::Mutex<Vec<Waker>>>,
-);
+type SessionSlot = Arc<Mutex<Option<SessionCoordinator>>>;
+type SessionMap = HashMap<SessionId, SessionEntry>;
+
+struct SessionEntry {
+    one_time_id: OneTimeId,
+    coordinator: SessionSlot,
+}
+
+struct CoordinatorContext {
+    id: SessionId,
+    keypair: Arc<SnowKeypair>,
+    peer: ConnectionInfo,
+    sender: UnboundedSender<Outgoing>,
+}
+
+struct SessionCoordinator {
+    context: CoordinatorContext,
+    phase: SessionPhase,
+}
+
+enum SessionPhase {
+    Initiator {
+        attempt: Box<PendingSessionInitiator>,
+        readiness: oneshot::Sender<()>,
+    },
+    Responder {
+        readiness: oneshot::Sender<()>,
+        stage: ResponderStage,
+    },
+    Established(Session),
+}
+
+enum ResponderStage {
+    Poking(Box<PendingSessionPoker>),
+    Paths(HashMap<SocketAddr, PendingSessionResponder>),
+}
+
+impl CoordinatorContext {
+    fn new_poker(&self) -> Result<PendingSessionPoker, snow::Error> {
+        let responder = SnowResponder::new(&self.keypair, &self.peer.public_key)?;
+        Ok(PendingSessionPoker::new(
+            self.sender.clone(),
+            self.id,
+            self.peer.clone(),
+            responder,
+        ))
+    }
+
+    fn handle_responder(
+        &self,
+        readiness: oneshot::Sender<()>,
+        stage: ResponderStage,
+        src: SocketAddr,
+        packet: &SessionPacket,
+    ) -> Option<SessionPhase> {
+        let raw_message = match bincode::deserialize::<RawMessage>(&packet.data) {
+            Ok(message) => message,
+            Err(e) => {
+                log::debug!(
+                    "Responder failed to deserialize packet session={} src={} err={e:#}",
+                    self.id,
+                    src
+                );
+                return Some(SessionPhase::Responder { readiness, stage });
+            }
+        };
+
+        match (stage, raw_message) {
+            (ResponderStage::Poking(poker), RawMessage::HandshakeInitiation(_)) => {
+                match (*poker).handle_incoming(src, packet) {
+                    Ok(HandshakeTransition::Advance(attempt)) => {
+                        log::debug!(
+                            "PendingSessionResponder created session={} remote_addr={}",
+                            self.id,
+                            src
+                        );
+                        let paths = HashMap::from([(src, attempt)]);
+                        Some(SessionPhase::Responder {
+                            readiness,
+                            stage: ResponderStage::Paths(paths),
+                        })
+                    }
+                    Ok(HandshakeTransition::Reject(poker)) => Some(SessionPhase::Responder {
+                        readiness,
+                        stage: ResponderStage::Poking(Box::new(poker)),
+                    }),
+                    Err(e) => {
+                        log::debug!(
+                            "PendingSessionPoker responder() failed session={} src={} packet_len={} with {e:#}",
+                            self.id,
+                            src,
+                            packet.data.len()
+                        );
+                        match self.new_poker() {
+                            Ok(poker) => Some(SessionPhase::Responder {
+                                readiness,
+                                stage: ResponderStage::Poking(Box::new(poker)),
+                            }),
+                            Err(e) => {
+                                log::debug!(
+                                    "Failed to restart poker session={} err={e:#}",
+                                    self.id
+                                );
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+            (ResponderStage::Poking(poker), _) => Some(SessionPhase::Responder {
+                readiness,
+                stage: ResponderStage::Poking(poker),
+            }),
+            (ResponderStage::Paths(mut paths), RawMessage::HandshakeInitiation(initiation)) => {
+                self.add_responder_path(&mut paths, src, initiation);
+                Some(SessionPhase::Responder {
+                    readiness,
+                    stage: ResponderStage::Paths(paths),
+                })
+            }
+            (ResponderStage::Paths(mut paths), RawMessage::Encrypted(_)) => {
+                let Some(attempt) = paths.remove(&src) else {
+                    return Some(SessionPhase::Responder {
+                        readiness,
+                        stage: ResponderStage::Paths(paths),
+                    });
+                };
+                match attempt.handle_incoming(src, packet) {
+                    Ok(HandshakeTransition::Advance(session)) => {
+                        let _ = readiness.send(());
+                        Some(SessionPhase::Established(session))
+                    }
+                    Ok(HandshakeTransition::Reject(attempt)) => {
+                        paths.insert(src, attempt);
+                        Some(SessionPhase::Responder {
+                            readiness,
+                            stage: ResponderStage::Paths(paths),
+                        })
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "PendingSessionResponder session() failed session={} src={} packet_len={} err={e:#}",
+                            self.id,
+                            src,
+                            packet.data.len()
+                        );
+                        Some(SessionPhase::Responder {
+                            readiness,
+                            stage: ResponderStage::Paths(paths),
+                        })
+                    }
+                }
+            }
+            (ResponderStage::Paths(paths), _) => Some(SessionPhase::Responder {
+                readiness,
+                stage: ResponderStage::Paths(paths),
+            }),
+        }
+    }
+
+    fn add_responder_path(
+        &self,
+        paths: &mut HashMap<SocketAddr, PendingSessionResponder>,
+        src: SocketAddr,
+        initiation: SnowInitiation,
+    ) {
+        let max_paths = self.peer.addresses.len().max(1);
+        if paths.len() >= max_paths && !paths.contains_key(&src) {
+            log::debug!(
+                "Responder path limit reached session={} src={} limit={}",
+                self.id,
+                src,
+                max_paths
+            );
+            return;
+        }
+
+        let responder = match SnowResponder::new(&self.keypair, &self.peer.public_key) {
+            Ok(responder) => responder,
+            Err(e) => {
+                log::debug!(
+                    "Failed to create responder session={} src={} err={e:#}",
+                    self.id,
+                    src
+                );
+                return;
+            }
+        };
+        match responder.response(initiation) {
+            Ok(SnowTransition::Advance(advance)) => {
+                let pending = PendingSessionResponder::new(
+                    self.sender.clone(),
+                    self.id,
+                    src,
+                    advance.transport,
+                    advance.response,
+                    self.peer.public_key.clone(),
+                );
+                paths.insert(src, pending);
+                log::debug!(
+                    "PendingSessionResponder created session={} remote_addr={}",
+                    self.id,
+                    src
+                );
+            }
+            Ok(SnowTransition::Reject(rejection)) => {
+                log::debug!(
+                    "PendingSessionResponder rejected initiation session={} src={} err={:#}",
+                    self.id,
+                    src,
+                    rejection.error
+                );
+            }
+            Err(e) => {
+                log::debug!(
+                    "PendingSessionResponder responder() failed session={} src={} err={e:#}",
+                    self.id,
+                    src
+                );
+            }
+        }
+    }
+}
+
+impl SessionCoordinator {
+    async fn handle_incoming(self, src: SocketAddr, packet: SessionPacket) -> Option<Self> {
+        let Self { context, phase } = self;
+        let phase = match phase {
+            SessionPhase::Established(mut session) => {
+                let packet_len = packet.data.len();
+                if let Err(e) = session.handle_incoming(src, packet).await {
+                    log::debug!(
+                        "Established session handle_incoming failed session={} src={} packet_len={} err={e:#}",
+                        context.id,
+                        src,
+                        packet_len
+                    );
+                }
+                SessionPhase::Established(session)
+            }
+            SessionPhase::Initiator { attempt, readiness } => {
+                match attempt.handle_incoming(src, &packet) {
+                    Ok(HandshakeTransition::Advance(session)) => {
+                        let _ = readiness.send(());
+                        SessionPhase::Established(session)
+                    }
+                    Ok(HandshakeTransition::Reject(attempt)) => SessionPhase::Initiator {
+                        attempt: Box::new(attempt),
+                        readiness,
+                    },
+                    Err(e) => {
+                        log::debug!(
+                        "PendingSessionInitiator session() failed session={} src={} packet_len={} with {e:#}",
+                        context.id,
+                        src,
+                        packet.data.len()
+                    );
+                        return None;
+                    }
+                }
+            }
+            SessionPhase::Responder { readiness, stage } => {
+                context.handle_responder(readiness, stage, src, &packet)?
+            }
+        };
+        Some(Self { context, phase })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Handler {
     outgoing_sender: UnboundedSender<Outgoing>,
-    pending_sessions_poker: Arc<Mutex<HashMap<SessionId, PendingSessionPokerWakers>>>,
-    pending_sessions_initiator: Arc<Mutex<HashMap<SessionId, PendingSessionInitiatorWakers>>>,
-    pending_sessions_responder: Arc<Mutex<HashMap<SessionId, PendingSessionResponderWakers>>>,
-    established_sessions: Arc<Mutex<HashMap<SessionId, (OneTimeId, Session)>>>,
+    sessions: Arc<std::sync::Mutex<SessionMap>>,
     keypair: Arc<SnowKeypair>,
 }
 
@@ -65,162 +304,64 @@ impl Handler {
         (
             Handler {
                 outgoing_sender,
-                pending_sessions_poker: Arc::new(Mutex::new(HashMap::new())),
-                pending_sessions_initiator: Arc::new(Mutex::new(HashMap::new())),
-                pending_sessions_responder: Arc::new(Mutex::new(HashMap::new())),
-                established_sessions: Arc::new(Mutex::new(HashMap::new())),
+                sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 keypair: Arc::new(keypair),
             },
             outgoing_receiver,
         )
     }
+
+    fn slot(&self, id: SessionId) -> Option<SessionSlot> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|entry| entry.coordinator.clone())
+    }
+
     pub(crate) async fn handle_incoming(
         &mut self,
         src: SocketAddr,
         data: Vec<u8>,
     ) -> Result<(), bincode::Error> {
         let packet: SessionPacket = bincode::deserialize(&data[..])?;
-        let id = packet.id;
-        if let Some((pending_session, one_time_id, sender, wakers)) = {
-            let mut guard = self.pending_sessions_poker.lock().await;
-            guard.remove(&packet.id)
-        } {
-            match pending_session.handle_incoming(src, &packet) {
-                Ok(HandshakeTransition::Advance(session)) => {
-                    log::debug!(
-                        "PendingSessionPoker -> PendingSessionResponder session={} src={} remote_addr={}",
-                        id,
-                        src,
-                        session.remote_addr()
-                    );
-                    let mut guard = self.pending_sessions_responder.lock().await;
-                    guard.insert(id, (session, one_time_id, sender, wakers));
-                }
-                Ok(HandshakeTransition::Reject(pending_session)) => {
-                    let mut guard = self.pending_sessions_poker.lock().await;
-                    guard.insert(id, (pending_session, one_time_id, sender, wakers));
-                }
-                Err(e) => {
-                    log::debug!(
-                        "PendingSessionPoker responder() failed session={} src={} packet_len={} with {e:#}",
-                        id,
-                        src,
-                        packet.data.len()
-                    );
-                }
-            }
+        let Some(slot) = self.slot(packet.id) else {
             return Ok(());
-        }
-        if let Some((pending_session, one_time_id, sender, wakers)) = {
-            let mut guard = self.pending_sessions_initiator.lock().await;
-            guard.remove(&packet.id)
-        } {
-            match pending_session.handle_incoming(src, &packet) {
-                Ok(HandshakeTransition::Advance(session)) => {
-                    if let Err(e) = self
-                        .upgrade_session(id, one_time_id, session, sender, wakers)
-                        .await
-                    {
-                        log::debug!(
-                            "Handler upgrade_session() failed session={} src={} packet_len={} err={e:#}",
-                            id,
-                            src,
-                            packet.data.len()
-                        );
-                    }
-                }
-                Ok(HandshakeTransition::Reject(pending_session)) => {
-                    let mut guard = self.pending_sessions_initiator.lock().await;
-                    guard.insert(id, (pending_session, one_time_id, sender, wakers));
-                }
-                Err(e) => {
-                    log::debug!(
-                        "PendingSessionInitiator session() failed session={} src={} packet_len={} with {e:#}",
-                        id,
-                        src,
-                        packet.data.len()
-                    );
-                }
-            }
+        };
+        let mut guard = slot.lock().await;
+        let Some(coordinator) = guard.take() else {
             return Ok(());
-        }
-        if let Some((pending_session, one_time_id, sender, wakers)) = {
-            let mut guard = self.pending_sessions_responder.lock().await;
-            guard.remove(&packet.id)
-        } {
-            match pending_session.handle_incoming(src, &packet) {
-                Ok(HandshakeTransition::Advance(session)) => {
-                    if let Err(e) = self
-                        .upgrade_session(id, one_time_id, session, sender, wakers)
-                        .await
-                    {
-                        log::debug!("Handler upgrade_session() failed session={} err={e:#}", id);
-                    }
-                }
-                Ok(HandshakeTransition::Reject(pending_session)) => {
-                    let mut guard = self.pending_sessions_responder.lock().await;
-                    guard.insert(id, (pending_session, one_time_id, sender, wakers));
-                }
-                Err(e) => {
-                    log::debug!(
-                        "PendingSessionResponder session() failed session={} src={} packet_len={} err={e:#}",
-                        id,
-                        src,
-                        packet.data.len()
-                    );
-                }
-            }
-            return Ok(());
-        }
-        let mut established_sessions = self.established_sessions.lock().await;
-        if let Some(&mut (_, ref mut session)) = established_sessions.get_mut(&packet.id) {
-            let packet_len = packet.data.len();
-            if let Err(e) = session.handle_incoming(src, packet).await {
-                log::debug!(
-                    "Established session handle_incoming failed session={} src={} packet_len={} err={e:#}",
-                    id,
-                    src,
-                    packet_len
-                );
-            }
-        }
-        Ok(())
-    }
-
-    async fn upgrade_session(
-        &self,
-        id: SessionId,
-        one_time_id: OneTimeId,
-        session: Session,
-        sender: broadcast::Sender<()>,
-        wakers: Arc<std::sync::Mutex<Vec<Waker>>>,
-    ) -> Result<(), broadcast::error::SendError<()>> {
-        {
-            let mut established_sessions = self.established_sessions.lock().await;
-            established_sessions.insert(id, (one_time_id, session));
-        }
-        sender.send(())?;
-        let waker_guard = wakers.lock().unwrap();
-        waker_guard
-            .clone()
-            .into_iter()
-            .for_each(|w| w.wake_by_ref());
+        };
+        *guard = coordinator.handle_incoming(src, packet).await;
         Ok(())
     }
 
     pub(crate) async fn send(&self, id: SessionId, data: Vec<u8>) -> anyhow::Result<()> {
-        let mut established_sessions = self.established_sessions.lock().await;
-        let &mut (_, ref mut session) = established_sessions.get_mut(&id).ok_or(
-            anyhow::anyhow!("SessionId {id} is not in established sessions"),
-        )?;
+        let slot = self
+            .slot(id)
+            .ok_or_else(|| anyhow::anyhow!("SessionId {id} is not in established sessions"))?;
+        let mut guard = slot.lock().await;
+        let coordinator = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("SessionId {id} is not in established sessions"))?;
+        let SessionPhase::Established(session) = &mut coordinator.phase else {
+            return Err(anyhow::anyhow!(
+                "SessionId {id} is not in established sessions"
+            ));
+        };
         session.send(data).await
     }
 
     pub(crate) async fn recv_from(&self, id: SessionId) -> Option<Receiving> {
-        let mut established_sessions = self.established_sessions.lock().await;
-        let &mut (_, ref mut session) = established_sessions.get_mut(&id)?;
+        let slot = self.slot(id)?;
+        let mut guard = slot.lock().await;
+        let coordinator = guard.as_mut()?;
+        let SessionPhase::Established(session) = &mut coordinator.phase else {
+            return None;
+        };
         if session.is_dead() {
-            established_sessions.remove(&id);
+            drop(guard);
+            self.remove_session(id, None);
             None
         } else {
             session.recv()
@@ -228,182 +369,136 @@ impl Handler {
     }
 
     pub(crate) async fn remote_addr(&self, id: SessionId) -> Option<SocketAddr> {
-        let established_sessions = self.established_sessions.lock().await;
-        established_sessions
-            .get(&id)
-            .map(|(_, ref session)| session.remote_addr)
+        let slot = self.slot(id)?;
+        let guard = slot.lock().await;
+        match guard.as_ref()?.phase {
+            SessionPhase::Established(ref session) => Some(session.remote_addr),
+            _ => None,
+        }
     }
 
-    pub(crate) async fn initiate(
+    pub(crate) fn initiate(
         &mut self,
         id: SessionId,
         info: ConnectionInfo,
     ) -> Result<SessionReady, snow::Error> {
-        self.remove_session(id, None).await;
+        self.remove_session(id, None);
         let initiator = SnowInitiator::new(&self.keypair, &info.public_key)?;
-        let pending =
-            PendingSessionInitiator::new(self.outgoing_sender.clone(), id, info, initiator);
-        let wakers = Arc::new(std::sync::Mutex::new(vec![]));
-        let mut guard = self.pending_sessions_initiator.lock().await;
-        let (sender, receiver) = broadcast::channel(10);
-
-        let one_time_id = Uuid::new_v4();
-        guard.insert(id, (pending, one_time_id, sender, wakers.clone()));
-        Ok(SessionReady::new(
+        let attempt =
+            PendingSessionInitiator::new(self.outgoing_sender.clone(), id, info.clone(), initiator);
+        let context = CoordinatorContext {
             id,
-            one_time_id,
-            wakers,
-            receiver,
-            self.clone(),
-        ))
+            keypair: self.keypair.clone(),
+            peer: info,
+            sender: self.outgoing_sender.clone(),
+        };
+        let one_time_id = Uuid::new_v4();
+        let (readiness, ready_rx) = oneshot::channel();
+        let coordinator = SessionCoordinator {
+            context,
+            phase: SessionPhase::Initiator {
+                attempt: Box::new(attempt),
+                readiness,
+            },
+        };
+        let slot = Arc::new(Mutex::new(Some(coordinator)));
+        self.sessions.lock().unwrap().insert(
+            id,
+            SessionEntry {
+                one_time_id,
+                coordinator: slot,
+            },
+        );
+        Ok(session_ready(id, one_time_id, ready_rx, self.clone()))
     }
 
-    pub(crate) async fn respond(
+    pub(crate) fn respond(
         &mut self,
         id: SessionId,
         info: ConnectionInfo,
     ) -> Result<SessionReady, snow::Error> {
-        self.remove_session(id, None).await;
-        let responder = SnowResponder::new(&self.keypair, &info.public_key)?;
-        let poking = PendingSessionPoker::new(self.outgoing_sender.clone(), id, info, responder);
-        let wakers = Arc::new(std::sync::Mutex::new(vec![]));
-        let mut guard = self.pending_sessions_poker.lock().await;
-        let (sender, receiver) = broadcast::channel(10);
-
-        let one_time_id = Uuid::new_v4();
-        guard.insert(id, (poking, one_time_id, sender, wakers.clone()));
-        Ok(SessionReady::new(
+        self.remove_session(id, None);
+        let context = CoordinatorContext {
             id,
-            one_time_id,
-            wakers,
-            receiver,
-            self.clone(),
-        ))
+            keypair: self.keypair.clone(),
+            peer: info,
+            sender: self.outgoing_sender.clone(),
+        };
+        let poker = context.new_poker()?;
+        let one_time_id = Uuid::new_v4();
+        let (readiness, ready_rx) = oneshot::channel();
+        let coordinator = SessionCoordinator {
+            context,
+            phase: SessionPhase::Responder {
+                readiness,
+                stage: ResponderStage::Poking(Box::new(poker)),
+            },
+        };
+        let slot = Arc::new(Mutex::new(Some(coordinator)));
+        self.sessions.lock().unwrap().insert(
+            id,
+            SessionEntry {
+                one_time_id,
+                coordinator: slot,
+            },
+        );
+        Ok(session_ready(id, one_time_id, ready_rx, self.clone()))
     }
 
     pub(crate) fn close_session(&self, id: SessionId, one_time_id: OneTimeId) {
-        let handler = self.clone();
-        tokio::task::spawn(async move {
-            handler.remove_session(id, Some(one_time_id)).await;
-        });
+        self.remove_session(id, Some(one_time_id));
     }
 
-    async fn remove_session(&self, id: SessionId, one_time_id: Option<OneTimeId>) {
+    fn remove_session(&self, id: SessionId, one_time_id: Option<OneTimeId>) {
         debug!("Removing session id={:?} one_time_id={:?}", id, one_time_id);
-        {
-            let mut established_sessions = self.established_sessions.lock().await;
-            if one_time_id.as_ref().is_none_or(|wanted| {
-                established_sessions
-                    .get(&id)
-                    .is_some_and(|(current_one_time_id, _)| wanted == current_one_time_id)
-            }) {
-                debug!(
-                    "Removing established session id={:?} one_time_id={:?}",
-                    id, one_time_id
-                );
-                let _ = established_sessions.remove(&id);
-            }
-        }
-        {
-            let mut responder = self.pending_sessions_responder.lock().await;
-            if one_time_id.as_ref().is_none_or(|wanted| {
-                responder
-                    .get(&id)
-                    .is_some_and(|(_, current_one_time_id, _, _)| wanted == current_one_time_id)
-            }) {
-                debug!(
-                    "Removing responding session id={:?} one_time_id={:?}",
-                    id, one_time_id
-                );
-                let _ = responder.remove(&id);
-            }
-        }
-        {
-            let mut pokers = self.pending_sessions_poker.lock().await;
-            if one_time_id.as_ref().is_none_or(|wanted| {
-                pokers
-                    .get(&id)
-                    .is_some_and(|(_, current_one_time_id, _, _)| wanted == current_one_time_id)
-            }) {
-                debug!(
-                    "Removing poker session id={:?} one_time_id={:?}",
-                    id, one_time_id
-                );
-                let _ = pokers.remove(&id);
-            }
-        }
-        {
-            let mut initiating = self.pending_sessions_initiator.lock().await;
-            if one_time_id.as_ref().is_none_or(|wanted| {
-                initiating
-                    .get(&id)
-                    .is_some_and(|(_, current_one_time_id, _, _)| wanted == current_one_time_id)
-            }) {
-                debug!(
-                    "Removing initiating session id={:?} one_time_id={:?}",
-                    id, one_time_id
-                );
-                let _ = initiating.remove(&id);
-            }
+        let mut sessions = self.sessions.lock().unwrap();
+        let matches = sessions
+            .get(&id)
+            .is_some_and(|entry| one_time_id.is_none_or(|wanted| entry.one_time_id == wanted));
+        if matches {
+            debug!("Removing session id={:?} one_time_id={:?}", id, one_time_id);
+            let _ = sessions.remove(&id);
         }
     }
 }
 
-pub(crate) struct SessionReady {
+pub(crate) type SessionReady = Pin<Box<dyn Future<Output = (SessionId, OneTimeId)> + Send>>;
+
+struct SessionReadyGuard {
     id: SessionId,
     one_time_id: OneTimeId,
-    wakers: Arc<std::sync::Mutex<Vec<Waker>>>,
-    added_waker: bool,
-    receiver: Receiver<()>,
     handler: Handler,
-    completed: Arc<std::sync::Mutex<bool>>,
+    completed: bool,
 }
 
-impl SessionReady {
-    pub(crate) fn new(
-        id: SessionId,
-        one_time_id: OneTimeId,
-        wakers: Arc<std::sync::Mutex<Vec<Waker>>>,
-        receiver: Receiver<()>,
-        handler: Handler,
-    ) -> SessionReady {
-        SessionReady {
-            id,
-            one_time_id,
-            wakers,
-            added_waker: false,
-            receiver,
-            handler,
-            completed: Arc::new(std::sync::Mutex::new(false)),
-        }
-    }
-}
-
-impl Future for SessionReady {
-    type Output = (SessionId, OneTimeId);
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.receiver.try_recv().is_ok() {
-            let mut completed_guard = self.completed.lock().unwrap();
-            *completed_guard = true;
-            return Poll::Ready((self.id, self.one_time_id));
-        }
-        if !self.added_waker {
-            {
-                let mut wakers_guard = self.wakers.lock().unwrap();
-                wakers_guard.push(cx.waker().to_owned());
-            }
-            self.added_waker = true;
-        }
-        Poll::Pending
-    }
-}
-
-impl Drop for SessionReady {
+impl Drop for SessionReadyGuard {
     fn drop(&mut self) {
-        let completed = *self.completed.lock().unwrap();
-        if !completed {
+        if !self.completed {
             self.handler.close_session(self.id, self.one_time_id);
         }
     }
+}
+
+fn session_ready(
+    id: SessionId,
+    one_time_id: OneTimeId,
+    receiver: oneshot::Receiver<()>,
+    handler: Handler,
+) -> SessionReady {
+    let guard = SessionReadyGuard {
+        id,
+        one_time_id,
+        handler,
+        completed: false,
+    };
+    Box::pin(async move {
+        let mut guard = guard;
+        if receiver.await.is_ok() {
+            guard.completed = true;
+            (id, one_time_id)
+        } else {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    })
 }
